@@ -1,37 +1,35 @@
-import { type User, type InsertUser } from "@shared/schema";
 import { randomUUID } from "crypto";
-
-// modify the interface with any CRUD methods
-// you might need
+import type { ScrapeResult, ScrapeHistoryItem } from "@shared/schema";
 
 export interface IStorage {
-  getUser(id: string): Promise<User | undefined>;
-  getUserByUsername(username: string): Promise<User | undefined>;
-  createUser(user: InsertUser): Promise<User>;
+  addScrapeResult(url: string, result: ScrapeResult): ScrapeHistoryItem;
+  getScrapeHistory(): ScrapeHistoryItem[];
+  clearHistory(): void;
 }
 
 export class MemStorage implements IStorage {
-  private users: Map<string, User>;
+  private history: ScrapeHistoryItem[] = [];
 
-  constructor() {
-    this.users = new Map();
+  addScrapeResult(url: string, result: ScrapeResult): ScrapeHistoryItem {
+    const item: ScrapeHistoryItem = {
+      id: randomUUID(),
+      url,
+      result,
+      scrapedAt: new Date().toISOString(),
+    };
+    this.history.unshift(item);
+    if (this.history.length > 50) {
+      this.history = this.history.slice(0, 50);
+    }
+    return item;
   }
 
-  async getUser(id: string): Promise<User | undefined> {
-    return this.users.get(id);
+  getScrapeHistory(): ScrapeHistoryItem[] {
+    return [...this.history];
   }
 
-  async getUserByUsername(username: string): Promise<User | undefined> {
-    return Array.from(this.users.values()).find(
-      (user) => user.username === username,
-    );
-  }
-
-  async createUser(insertUser: InsertUser): Promise<User> {
-    const id = randomUUID();
-    const user: User = { ...insertUser, id };
-    this.users.set(id, user);
-    return user;
+  clearHistory(): void {
+    this.history = [];
   }
 }
 
