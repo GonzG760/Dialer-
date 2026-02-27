@@ -421,6 +421,7 @@ export default function Home() {
   const [singleUrl, setSingleUrl] = useState("");
   const [bulkUrls, setBulkUrls] = useState("");
   const [directoryUrl, setDirectoryUrl] = useState("");
+  const [dirListName, setDirListName] = useState("");
   const [dirMaxPages, setDirMaxPages] = useState("10");
   const [dirMaxListings, setDirMaxListings] = useState("500");
   const [dirDelay, setDirDelay] = useState("1.0");
@@ -480,14 +481,16 @@ export default function Home() {
   });
 
   const directoryMutation = useMutation({
-    mutationFn: async (params: { url: string; max_pages: number; max_listings: number; delay_seconds: number }) => {
-      const res = await apiRequest("POST", "/api/scrape_directory", { ...params, save: true });
-      return (await res.json()) as DirectoryScrapeResponse;
+    mutationFn: async (params: { url: string; max_pages: number; max_listings: number; delay_seconds: number; list_name: string }) => {
+      const res = await apiRequest("POST", "/api/scrape_directory", { ...params, save: true, list_name: params.list_name });
+      return (await res.json()) as DirectoryScrapeResponse & { list_id?: number; list_name?: string };
     },
     onSuccess: (data) => {
       setDirResult(data);
       queryClient.invalidateQueries({ queryKey: ["/api/directory_leads"] });
-      toast({ title: `Found ${data.count} listings across ${data.pages_scraped} pages` });
+      queryClient.invalidateQueries({ queryKey: ["/api/lists"] });
+      const listMsg = data.list_name ? ` → saved to "${data.list_name}"` : "";
+      toast({ title: `Found ${data.count} listings across ${data.pages_scraped} pages${listMsg}` });
     },
     onError: (err: Error) => {
       toast({ title: "Directory scraping failed", description: err.message, variant: "destructive" });
@@ -556,6 +559,7 @@ export default function Home() {
     if (!directoryUrl.trim()) return;
     directoryMutation.mutate({
       url: directoryUrl.trim(),
+      list_name: dirListName.trim(),
       max_pages: parseInt(dirMaxPages) || 10,
       max_listings: parseInt(dirMaxListings) || 500,
       delay_seconds: parseFloat(dirDelay) || 1.0,
@@ -682,6 +686,17 @@ export default function Home() {
 
                 <TabsContent value="directory">
                   <form onSubmit={handleDirectorySubmit} data-testid="form-directory">
+                    <div className="mb-3">
+                      <Label className="text-xs text-muted-foreground">List Name</Label>
+                      <Input
+                        type="text"
+                        placeholder='e.g. "LA Plumbers" — names your CRM list'
+                        value={dirListName}
+                        onChange={(e) => setDirListName(e.target.value)}
+                        disabled={directoryMutation.isPending}
+                        data-testid="input-dir-list-name"
+                      />
+                    </div>
                     <div className="flex gap-2 mb-3">
                       <div className="relative flex-1">
                         <FolderSearch className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground pointer-events-none" />

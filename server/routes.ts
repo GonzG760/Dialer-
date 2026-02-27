@@ -148,7 +148,9 @@ export async function registerRoutes(
         return res.status(400).json({ message: "Invalid request", errors: parsed.error.errors });
       }
       const { url, max_pages, max_listings, delay_seconds, save } = parsed.data;
+      const listName = (req.body.list_name || "").trim();
       const response = await scrapeDirectory(url, max_pages, max_listings, delay_seconds);
+
       if (save && response.results.length > 0) {
         const toInsert: InsertDirectoryLead[] = response.results.map((r) => ({
           business_name: r.business_name,
@@ -165,7 +167,50 @@ export async function registerRoutes(
         await storage.bulkInsertDirectoryLeads(toInsert);
         response.saved = true;
       }
-      return res.json(response);
+
+      let listId: number | null = null;
+      let savedListName: string | null = null;
+
+      if (listName && response.results.length > 0) {
+        const list = await storage.createList({
+          name: listName,
+          source: "directory",
+          source_url: url,
+          pages_planned: max_pages,
+        });
+        listId = list.id;
+        savedListName = list.name;
+
+        const crmData: InsertCrmLead[] = response.results.map(r => {
+          const normalized = normalizePhone(r.phone);
+          return {
+            list_id: list.id,
+            business_name: r.business_name || "",
+            phone_e164: normalized.e164,
+            phone_raw: r.phone || "",
+            listing_url: r.listing_url || "",
+            website: r.website || null,
+            address: r.address || null,
+            category: r.industry || null,
+            tags: "[]",
+            lead_status: normalized.valid ? "new" : "invalid_phone",
+            notes: null,
+            raw_source_url: r.source_page_url || null,
+          };
+        });
+
+        await storage.bulkUpsertCrmLeads(crmData);
+        await storage.updateList(list.id, {
+          status: "ready",
+          pages_scraped: response.pages_scraped,
+        });
+      }
+
+      return res.json({
+        ...response,
+        list_id: listId,
+        list_name: savedListName,
+      });
     } catch (err: any) {
       console.error("Directory scrape error:", err);
       return res.status(500).json({ message: "Directory scraping failed.", error: err.message });
