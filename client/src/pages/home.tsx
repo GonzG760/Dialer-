@@ -54,6 +54,7 @@ import {
   SiTiktok,
 } from "react-icons/si";
 import { FaXTwitter } from "react-icons/fa6";
+import { Link } from "wouter";
 import type { Lead, DirectoryLead, DirectoryScrapeResponse, VerificationReport } from "@shared/schema";
 
 function confidenceColor(conf: number): string {
@@ -592,15 +593,19 @@ export default function Home() {
           <p className="text-muted-foreground text-sm max-w-lg mx-auto mb-3" data-testid="text-subtitle">
             Paste URLs to extract business name, industry, phone, emails, socials, and address. All leads are saved automatically.
           </p>
-          <div className="flex items-center justify-center gap-3">
-            <a href="/lists" className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-primary/10 text-primary text-sm font-medium hover:bg-primary/20 transition-colors" data-testid="link-crm">
+          <div className="flex items-center justify-center gap-3 flex-wrap">
+            <Link href="/lists" className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-primary/10 text-primary text-sm font-medium hover:bg-primary/20 transition-colors" data-testid="link-crm">
               <Phone className="w-4 h-4" />
               CRM &amp; Dialer
-            </a>
-            <a href="/analytics" className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 text-sm font-medium hover:bg-emerald-500/20 transition-colors" data-testid="link-analytics">
+            </Link>
+            <Link href="/dialer" className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-violet-500/10 text-violet-700 dark:text-violet-400 text-sm font-medium hover:bg-violet-500/20 transition-colors" data-testid="link-dialer">
+              <Phone className="w-4 h-4" />
+              Quick Dialer
+            </Link>
+            <Link href="/analytics" className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 text-sm font-medium hover:bg-emerald-500/20 transition-colors" data-testid="link-analytics">
               <Zap className="w-4 h-4" />
               Analytics
-            </a>
+            </Link>
           </div>
         </div>
 

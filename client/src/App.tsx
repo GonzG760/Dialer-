@@ -11,6 +11,7 @@ import BatchPage from "@/pages/batch";
 import AnalyticsPage from "@/pages/analytics";
 import CampaignsPage from "@/pages/campaigns";
 import CampaignDetailPage from "@/pages/campaign-detail";
+import DialerPage from "@/pages/dialer";
 
 function Router() {
   return (
@@ -21,6 +22,7 @@ function Router() {
       <Route path="/lists" component={ListsPage} />
       <Route path="/lists/:id/leads" component={CrmLeadsPage} />
       <Route path="/lists/:id/batch" component={BatchPage} />
+      <Route path="/dialer" component={DialerPage} />
       <Route path="/analytics" component={AnalyticsPage} />
       <Route component={NotFound} />
     </Switch>
