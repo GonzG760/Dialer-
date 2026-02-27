@@ -1,0 +1,142 @@
+Here’s a Replit prompt you can paste that forces it to build the “directory scraper” you described: extract every listing on the page (business name + phone + industry), follow pagination until done, and return/export all leads — with the important guardrails so it actually runs and doesn’t just paint UI.
+
+⸻
+
+Replit Prompt (copy/paste)
+
+You are upgrading an existing FastAPI Replit app that currently enriches a single business website URL into one lead. I need a new capability: Directory Page Scraping with Pagination.
+
+Core outcome
+When I paste a directory/search results URL (example: a Yellow Pages results page), the app must:
+	1.	Detect it is a “directory/results” page (many businesses listed).
+	2.	Extract every business listing on that page and return structured leads:
+	•	business_name
+	•	phone_number
+	•	industry (best available: category/tag near the listing, or fallback to query term/page heading)
+	•	listing_url (the detail page if present)
+	•	source_page_url
+	3.	Automatically click “Next” and continue scraping pages until:
+	•	no next page exists, OR
+	•	a max page limit is reached, OR
+	•	it detects it is looping to a previous page.
+	4.	Deduplicate listings across pages (by phone number if present, else by business_name + listing_url).
+	5.	Save all extracted leads to SQLite and allow export via CSV/JSON.
+
+IMPORTANT compliance and reliability rules
+	•	Before scraping any domain, check robots.txt. If disallowed, stop and return a clear error message in JSON (do not scrape).
+	•	Rate limit requests (ex: 1–2 seconds between page fetches) and implement retry with backoff.
+	•	No infinite loops: keep a set of visited page URLs; stop if repeating.
+	•	Respect a max_pages parameter and max_listings parameter.
+	•	Must be resilient to layout changes: implement multiple extraction strategies and a scoring system.
+
+Implementation requirements (must be backend-first and fully connected)
+A Add new backend endpoints:
+	1.	POST /scrape_directory
+Inputs (form):
+	•	url (directory results page)
+	•	max_pages (default 10)
+	•	max_listings (default 500)
+	•	delay_seconds (default 1.0)
+	•	save (checkbox, default on)
+Output JSON:
+{ count, pages_scraped, saved, results:[{business_name, phone_number, industry, listing_url, source_page_url, confidence, notes}] }
+	2.	GET /directory_status (optional)
+Returns last run status: pages scraped, total leads found, errors.
+
+B Add UI elements to /:
+	•	A “Directory URL” form that posts to /scrape_directory
+	•	Show results (first 50) with total count
+	•	Provide export links for stored leads
+
+C Database updates
+	•	Create a new table directory_leads (or reuse leads with a type field).
+	•	Store:
+business_name, phone, industry, listing_url, source_page_url, domain, confidence, notes, created_at
+	•	Deduplicate on (domain + phone) if phone exists; else (domain + business_name + listing_url)
+
+Scraping logic requirements (robust extraction + pagination)
+	1.	HTML fetch
+
+	•	Use async httpx with headers and timeouts.
+	•	Detect and handle redirects.
+	•	Detect non-HTML responses.
+	•	Implement retry (3 attempts) with exponential backoff.
+
+	2.	Listing extraction
+Implement at least 3 extraction strategies that run in order until enough listings are found:
+Strategy 1: Generic “card/listing” pattern
+
+	•	Identify repeating containers by common patterns: class names containing “result”, “listing”, “card”, “business”.
+	•	Within each container, extract:
+	•	business_name: h2/h3/a text
+	•	phone_number: tel: links OR regex validated by phonenumbers
+	•	industry: category span, aria-labels, breadcrumbs, or page-level category if missing
+	•	listing_url: first relevant anchor
+
+Strategy 2: Structured data extraction
+	•	Parse JSON-LD (schema.org) for LocalBusiness/Organization items and map:
+name, telephone, url, category
+
+Strategy 3: Heuristic extraction
+	•	For each phone found on the page, find nearest business name element above it (DOM proximity) and pair them.
+	•	Use confidence scoring based on closeness and presence of labels.
+
+Validate phone numbers with phonenumbers and normalize format.
+	3.	Pagination
+
+	•	Detect next page by:
+	•	
+
+<a rel="next">
+
+
+
+	•	anchor/button text contains “Next”
+	•	pagination structure with current page + next link
+
+	•	Build absolute URL properly.
+	•	Continue until no next link or max_pages reached.
+	•	Stop if next page repeats or results stop increasing (stagnation detection).
+
+Confidence + Notes
+	•	Each extracted lead should include confidence score (0–1) based on:
+	•	phone validity
+	•	name length and quality
+	•	whether industry was explicit
+	•	whether listing_url existed
+	•	notes field should include which strategy found it and which page number.
+
+Testing and verification (required)
+Add a test runner file test_directory.py that:
+	1.	Calls /health and asserts ok
+	2.	Calls /scrape_directory on a user-provided URL via an environment variable DIRECTORY_TEST_URL
+	•	If DIRECTORY_TEST_URL is missing, the test should skip gracefully and print instructions.
+	3.	Asserts:
+	•	pages_scraped >= 1
+	•	count >= 10 (unless max_listings is less)
+	•	at least one valid phone exists
+	•	export.csv contains multiple rows after save=true
+	4.	Prints PASS/FAIL clearly
+
+Developer output
+	•	Produce the full code changes across:
+main.py
+scraper_directory.py (new)
+db.py updates
+utils.py updates (pagination helpers, robots.txt checker)
+test_directory.py
+	•	Ensure all endpoints are connected to real backend logic.
+	•	Provide run commands and example curl commands for /scrape_directory.
+
+Safety requirement
+Do not hardcode scraping for only one site. Keep it generic for directories. Always respect robots.txt and rate limits.
+
+⸻
+
+Final note
+
+It must return every listing on every page (not just one phone) and must paginate until completion within the configured limits. No UI-only solutions.
+
+⸻
+
+If you want, I can also tailor the prompt so it’s optimized specifically for YP-style pages without hardcoding, by adding extra selector fallbacks that frequently appear on directory sites (like result-card containers, tel links, etc.).

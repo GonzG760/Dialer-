@@ -42,7 +42,10 @@ import {
   Users,
   Share2,
   Zap,
+  FolderSearch,
+  AlertTriangle,
 } from "lucide-react";
+import { Label } from "@/components/ui/label";
 import {
   SiFacebook,
   SiInstagram,
@@ -51,7 +54,7 @@ import {
   SiTiktok,
 } from "react-icons/si";
 import { FaXTwitter } from "react-icons/fa6";
-import type { Lead } from "@shared/schema";
+import type { Lead, DirectoryLead, DirectoryScrapeResponse } from "@shared/schema";
 
 function confidenceColor(conf: number): string {
   if (conf >= 0.7) return "text-emerald-600 dark:text-emerald-400";
@@ -335,11 +338,93 @@ function LeadsTable({
   );
 }
 
+function DirectoryLeadsTable({
+  leads,
+  onDelete,
+  isDeleting,
+}: {
+  leads: DirectoryLead[];
+  onDelete: (id: number) => void;
+  isDeleting: boolean;
+}) {
+  if (leads.length === 0) {
+    return (
+      <div className="text-center py-16" data-testid="empty-dir-leads">
+        <div className="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-accent/60 mb-3">
+          <FolderSearch className="w-5 h-5 text-muted-foreground" />
+        </div>
+        <p className="text-sm text-muted-foreground">No directory leads yet. Scrape a directory page to get started.</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="rounded-md border overflow-auto" data-testid="table-dir-leads">
+      <Table>
+        <TableHeader>
+          <TableRow>
+            <TableHead className="min-w-[160px]">Business</TableHead>
+            <TableHead className="min-w-[120px]">Phone</TableHead>
+            <TableHead className="min-w-[120px]">Industry</TableHead>
+            <TableHead className="min-w-[100px]">Source</TableHead>
+            <TableHead className="min-w-[60px] text-center">Conf</TableHead>
+            <TableHead className="w-10"></TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {leads.map((lead) => (
+            <TableRow key={lead.id} data-testid={`dir-lead-row-${lead.id}`}>
+              <TableCell className="font-medium text-sm">
+                {lead.listing_url ? (
+                  <a href={lead.listing_url} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1" data-testid={`dir-link-${lead.id}`}>
+                    {lead.business_name || <span className="text-muted-foreground italic">Unknown</span>}
+                    <ExternalLink className="w-3 h-3 shrink-0 text-muted-foreground" />
+                  </a>
+                ) : (
+                  lead.business_name || <span className="text-muted-foreground italic">Unknown</span>
+                )}
+              </TableCell>
+              <TableCell className="text-sm font-mono">{lead.phone || "-"}</TableCell>
+              <TableCell className="text-sm">{lead.industry || "-"}</TableCell>
+              <TableCell className="text-sm">
+                <span className="truncate block max-w-[120px]">{lead.domain || "-"}</span>
+              </TableCell>
+              <TableCell className="text-center">
+                <span className={`text-xs font-semibold ${confidenceColor(lead.confidence || 0)}`}>
+                  {Math.round((lead.confidence || 0) * 100)}%
+                </span>
+              </TableCell>
+              <TableCell>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  onClick={() => onDelete(lead.id)}
+                  disabled={isDeleting}
+                  data-testid={`button-delete-dir-${lead.id}`}
+                >
+                  <Trash2 className="w-3.5 h-3.5 text-muted-foreground" />
+                </Button>
+              </TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+    </div>
+  );
+}
+
 export default function Home() {
   const [singleUrl, setSingleUrl] = useState("");
   const [bulkUrls, setBulkUrls] = useState("");
+  const [directoryUrl, setDirectoryUrl] = useState("");
+  const [dirMaxPages, setDirMaxPages] = useState("10");
+  const [dirMaxListings, setDirMaxListings] = useState("500");
+  const [dirDelay, setDirDelay] = useState("1.0");
+  const [dirResult, setDirResult] = useState<DirectoryScrapeResponse | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [activeSearch, setActiveSearch] = useState("");
+  const [dirSearchQuery, setDirSearchQuery] = useState("");
+  const [activeDirSearch, setActiveDirSearch] = useState("");
   const { toast } = useToast();
 
   const leadsQuery = useQuery<Lead[]>({
@@ -390,6 +475,40 @@ export default function Home() {
     },
   });
 
+  const directoryMutation = useMutation({
+    mutationFn: async (params: { url: string; max_pages: number; max_listings: number; delay_seconds: number }) => {
+      const res = await apiRequest("POST", "/api/scrape_directory", { ...params, save: true });
+      return (await res.json()) as DirectoryScrapeResponse;
+    },
+    onSuccess: (data) => {
+      setDirResult(data);
+      queryClient.invalidateQueries({ queryKey: ["/api/directory_leads"] });
+      toast({ title: `Found ${data.count} listings across ${data.pages_scraped} pages` });
+    },
+    onError: (err: Error) => {
+      toast({ title: "Directory scraping failed", description: err.message, variant: "destructive" });
+    },
+  });
+
+  const dirLeadsQuery = useQuery<DirectoryLead[]>({
+    queryKey: ["/api/directory_leads", activeDirSearch],
+    queryFn: async () => {
+      const url = activeDirSearch ? `/api/directory_leads?q=${encodeURIComponent(activeDirSearch)}` : "/api/directory_leads";
+      const res = await fetch(url, { credentials: "include" });
+      if (!res.ok) throw new Error("Failed to load directory leads");
+      return res.json();
+    },
+  });
+
+  const deleteDirMutation = useMutation({
+    mutationFn: async (id: number) => {
+      await apiRequest("DELETE", `/api/directory_leads/${id}`);
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["/api/directory_leads"] });
+    },
+  });
+
   const handleSingleSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (!singleUrl.trim()) return;
@@ -407,12 +526,29 @@ export default function Home() {
     bulkMutation.mutate(urls);
   };
 
+  const handleDirectorySubmit = (e: FormEvent) => {
+    e.preventDefault();
+    if (!directoryUrl.trim()) return;
+    directoryMutation.mutate({
+      url: directoryUrl.trim(),
+      max_pages: parseInt(dirMaxPages) || 10,
+      max_listings: parseInt(dirMaxListings) || 500,
+      delay_seconds: parseFloat(dirDelay) || 1.0,
+    });
+  };
+
   const handleSearch = (e: FormEvent) => {
     e.preventDefault();
     setActiveSearch(searchQuery);
   };
 
+  const handleDirSearch = (e: FormEvent) => {
+    e.preventDefault();
+    setActiveDirSearch(dirSearchQuery);
+  };
+
   const leads = leadsQuery.data || [];
+  const dirLeads = dirLeadsQuery.data || [];
 
   return (
     <div className="min-h-screen bg-background">
@@ -441,6 +577,10 @@ export default function Home() {
                   <TabsTrigger value="bulk" data-testid="tab-bulk">
                     <Users className="w-3.5 h-3.5 mr-1.5" />
                     Bulk URLs
+                  </TabsTrigger>
+                  <TabsTrigger value="directory" data-testid="tab-directory">
+                    <FolderSearch className="w-3.5 h-3.5 mr-1.5" />
+                    Directory
                   </TabsTrigger>
                 </TabsList>
 
@@ -504,6 +644,79 @@ export default function Home() {
                     </div>
                   </form>
                 </TabsContent>
+
+                <TabsContent value="directory">
+                  <form onSubmit={handleDirectorySubmit} data-testid="form-directory">
+                    <div className="flex gap-2 mb-3">
+                      <div className="relative flex-1">
+                        <FolderSearch className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground pointer-events-none" />
+                        <Input
+                          type="text"
+                          placeholder="Paste a directory/search results URL"
+                          value={directoryUrl}
+                          onChange={(e) => setDirectoryUrl(e.target.value)}
+                          className="pl-9"
+                          disabled={directoryMutation.isPending}
+                          data-testid="input-directory-url"
+                        />
+                      </div>
+                      <Button
+                        type="submit"
+                        disabled={directoryMutation.isPending || !directoryUrl.trim()}
+                        data-testid="button-scrape-directory"
+                      >
+                        {directoryMutation.isPending ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <FolderSearch className="w-4 h-4" />
+                        )}
+                        <span className="ml-1.5">Scrape</span>
+                      </Button>
+                    </div>
+                    <div className="grid grid-cols-3 gap-3">
+                      <div>
+                        <Label className="text-xs text-muted-foreground">Max Pages</Label>
+                        <Input
+                          type="number"
+                          min="1"
+                          max="100"
+                          value={dirMaxPages}
+                          onChange={(e) => setDirMaxPages(e.target.value)}
+                          disabled={directoryMutation.isPending}
+                          data-testid="input-max-pages"
+                        />
+                      </div>
+                      <div>
+                        <Label className="text-xs text-muted-foreground">Max Listings</Label>
+                        <Input
+                          type="number"
+                          min="1"
+                          max="2000"
+                          value={dirMaxListings}
+                          onChange={(e) => setDirMaxListings(e.target.value)}
+                          disabled={directoryMutation.isPending}
+                          data-testid="input-max-listings"
+                        />
+                      </div>
+                      <div>
+                        <Label className="text-xs text-muted-foreground">Delay (sec)</Label>
+                        <Input
+                          type="number"
+                          min="0.5"
+                          max="10"
+                          step="0.5"
+                          value={dirDelay}
+                          onChange={(e) => setDirDelay(e.target.value)}
+                          disabled={directoryMutation.isPending}
+                          data-testid="input-delay"
+                        />
+                      </div>
+                    </div>
+                    <p className="text-[11px] text-muted-foreground mt-2">
+                      Respects robots.txt, rate-limits requests, deduplicates by phone/name, and paginates automatically.
+                    </p>
+                  </form>
+                </TabsContent>
               </Tabs>
             </CardContent>
           </Card>
@@ -511,6 +724,7 @@ export default function Home() {
           <div className="space-y-4">
             {enrichMutation.isPending && <LoadingCard message="Enriching..." />}
             {bulkMutation.isPending && <LoadingCard message="Bulk enriching..." />}
+            {directoryMutation.isPending && <LoadingCard message="Scraping directory..." />}
             {!enrichMutation.isPending && enrichMutation.data && (
               <EnrichResultCard lead={enrichMutation.data} />
             )}
@@ -527,7 +741,32 @@ export default function Home() {
                 </CardContent>
               </Card>
             )}
-            {!enrichMutation.isPending && !enrichMutation.data && !bulkMutation.isPending && !bulkMutation.data && (
+            {!directoryMutation.isPending && dirResult && (
+              <Card data-testid="card-dir-result">
+                <CardContent className="pt-6">
+                  <div className="flex items-center gap-2 mb-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-500" />
+                    <p className="text-sm font-medium">Directory scrape complete</p>
+                  </div>
+                  <div className="space-y-1 text-xs text-muted-foreground">
+                    <p data-testid="text-dir-count">{dirResult.count} listings found</p>
+                    <p>{dirResult.pages_scraped} pages scraped</p>
+                    <p>{dirResult.saved ? "Saved to database" : "Not saved"}</p>
+                  </div>
+                  {dirResult.errors.length > 0 && (
+                    <div className="mt-2 space-y-1">
+                      {dirResult.errors.map((e, i) => (
+                        <div key={i} className="flex items-start gap-1.5 text-xs text-amber-600 dark:text-amber-400">
+                          <AlertTriangle className="w-3 h-3 mt-0.5 shrink-0" />
+                          <span>{e}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+            )}
+            {!enrichMutation.isPending && !enrichMutation.data && !bulkMutation.isPending && !bulkMutation.data && !directoryMutation.isPending && !dirResult && (
               <Card>
                 <CardContent className="pt-6 text-center py-10">
                   <div className="inline-flex items-center justify-center w-10 h-10 rounded-2xl bg-accent/60 mb-2">
@@ -622,6 +861,82 @@ export default function Home() {
               leads={leads}
               onDelete={(id) => deleteMutation.mutate(id)}
               isDeleting={deleteMutation.isPending}
+            />
+          )}
+        </div>
+
+        <div className="space-y-4 mt-8">
+          <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <h2 className="text-lg font-semibold" data-testid="text-dir-leads-title">Directory Leads</h2>
+              {!dirLeadsQuery.isLoading && (
+                <Badge variant="secondary" data-testid="badge-dir-lead-count">{dirLeads.length}</Badge>
+              )}
+            </div>
+            <div className="flex items-center gap-2 w-full sm:w-auto">
+              <form onSubmit={handleDirSearch} className="flex gap-2 flex-1 sm:flex-initial" data-testid="form-dir-search">
+                <div className="relative flex-1 sm:w-64">
+                  <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground pointer-events-none" />
+                  <Input
+                    type="search"
+                    placeholder="Search directory leads..."
+                    value={dirSearchQuery}
+                    onChange={(e) => setDirSearchQuery(e.target.value)}
+                    className="pl-9"
+                    data-testid="input-dir-search"
+                  />
+                </div>
+                <Button type="submit" variant="secondary" size="default" data-testid="button-dir-search">
+                  <Search className="w-3.5 h-3.5" />
+                </Button>
+                {activeDirSearch && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="default"
+                    onClick={() => { setDirSearchQuery(""); setActiveDirSearch(""); }}
+                    data-testid="button-clear-dir-search"
+                  >
+                    Clear
+                  </Button>
+                )}
+              </form>
+              <div className="flex gap-1">
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button variant="outline" size="icon" asChild data-testid="button-export-dir-csv">
+                      <a href="/api/export/directory/csv" download>
+                        <FileSpreadsheet className="w-4 h-4" />
+                      </a>
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>Export Directory CSV</TooltipContent>
+                </Tooltip>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button variant="outline" size="icon" asChild data-testid="button-export-dir-json">
+                      <a href="/api/export/directory/json" download>
+                        <FileJson className="w-4 h-4" />
+                      </a>
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>Export Directory JSON</TooltipContent>
+                </Tooltip>
+              </div>
+            </div>
+          </div>
+
+          {dirLeadsQuery.isLoading ? (
+            <div className="space-y-2">
+              {[1, 2, 3].map((i) => (
+                <Skeleton key={i} className="w-full h-12 rounded-md" />
+              ))}
+            </div>
+          ) : (
+            <DirectoryLeadsTable
+              leads={dirLeads}
+              onDelete={(id) => deleteDirMutation.mutate(id)}
+              isDeleting={deleteDirMutation.isPending}
             />
           )}
         </div>

@@ -68,3 +68,69 @@ export interface EnrichResult {
   confidence: number;
   notes: string;
 }
+
+export const directoryLeads = pgTable("directory_leads", {
+  id: serial("id").primaryKey(),
+  business_name: text("business_name").default(""),
+  phone: text("phone").default(""),
+  industry: text("industry").default(""),
+  listing_url: text("listing_url").default(""),
+  source_page_url: text("source_page_url").default(""),
+  domain: text("domain").default(""),
+  confidence: real("confidence").default(0),
+  notes: text("notes").default(""),
+  created_at: timestamp("created_at").defaultNow(),
+});
+
+export const insertDirectoryLeadSchema = createInsertSchema(directoryLeads).omit({
+  id: true,
+  created_at: true,
+});
+
+export type InsertDirectoryLead = z.infer<typeof insertDirectoryLeadSchema>;
+export type DirectoryLead = typeof directoryLeads.$inferSelect;
+
+export const directoryScrapeRequestSchema = z.object({
+  url: z.string().min(1, "URL is required").refine((val) => {
+    const trimmed = val.trim();
+    const withScheme = trimmed.startsWith("http://") || trimmed.startsWith("https://")
+      ? trimmed
+      : "https://" + trimmed;
+    try {
+      const u = new URL(withScheme);
+      if (!["http:", "https:"].includes(u.protocol)) return false;
+      const host = u.hostname.toLowerCase();
+      if (host === "localhost" || host === "127.0.0.1" || host === "0.0.0.0" || host === "::1") return false;
+      if (/^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.|169\.254\.)/.test(host)) return false;
+      if (!host.includes(".") && !host.includes(":")) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }, "Please enter a valid public URL"),
+  max_pages: z.number().min(1).max(100).default(10),
+  max_listings: z.number().min(1).max(2000).default(500),
+  delay_seconds: z.number().min(0.5).max(10).default(1.0),
+  save: z.boolean().default(true),
+});
+
+export type DirectoryScrapeRequest = z.infer<typeof directoryScrapeRequestSchema>;
+
+export interface DirectoryListingResult {
+  business_name: string;
+  phone: string;
+  industry: string;
+  listing_url: string;
+  source_page_url: string;
+  domain: string;
+  confidence: number;
+  notes: string;
+}
+
+export interface DirectoryScrapeResponse {
+  count: number;
+  pages_scraped: number;
+  saved: boolean;
+  results: DirectoryListingResult[];
+  errors: string[];
+}

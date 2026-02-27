@@ -2,8 +2,9 @@ import type { Express } from "express";
 import { type Server } from "http";
 import { storage } from "./storage";
 import { enrichOne, enrichMany } from "./scraper";
-import { scrapeRequestSchema, bulkScrapeRequestSchema } from "@shared/schema";
-import type { EnrichResult } from "@shared/schema";
+import { scrapeDirectory } from "./scraper-directory";
+import { scrapeRequestSchema, bulkScrapeRequestSchema, directoryScrapeRequestSchema } from "@shared/schema";
+import type { EnrichResult, InsertDirectoryLead } from "@shared/schema";
 
 export async function registerRoutes(
   httpServer: Server,
@@ -121,6 +122,98 @@ export async function registerRoutes(
       return res.send(csv);
     } catch (err: any) {
       return res.status(500).json({ message: "CSV export failed." });
+    }
+  });
+
+  app.post("/api/scrape_directory", async (req, res) => {
+    try {
+      const parsed = directoryScrapeRequestSchema.safeParse(req.body);
+      if (!parsed.success) {
+        return res.status(400).json({ message: "Invalid request", errors: parsed.error.errors });
+      }
+
+      const { url, max_pages, max_listings, delay_seconds, save } = parsed.data;
+      const response = await scrapeDirectory(url, max_pages, max_listings, delay_seconds);
+
+      if (save && response.results.length > 0) {
+        const toInsert: InsertDirectoryLead[] = response.results.map((r) => ({
+          business_name: r.business_name,
+          phone: r.phone,
+          industry: r.industry,
+          listing_url: r.listing_url,
+          source_page_url: r.source_page_url,
+          domain: r.domain || "",
+          confidence: r.confidence,
+          notes: r.notes,
+        }));
+        await storage.bulkInsertDirectoryLeads(toInsert);
+        response.saved = true;
+      }
+
+      return res.json(response);
+    } catch (err: any) {
+      console.error("Directory scrape error:", err);
+      return res.status(500).json({ message: "Directory scraping failed.", error: err.message });
+    }
+  });
+
+  app.get("/api/directory_leads", async (req, res) => {
+    try {
+      const q = (req.query.q as string) || undefined;
+      const limit = parseInt((req.query.limit as string) || "500", 10);
+      const dirLeads = await storage.listDirectoryLeads(q, limit);
+      return res.json(dirLeads);
+    } catch (err: any) {
+      return res.status(500).json({ message: "Failed to load directory leads." });
+    }
+  });
+
+  app.delete("/api/directory_leads/:id", async (req, res) => {
+    try {
+      const id = parseInt(req.params.id, 10);
+      await storage.deleteDirectoryLead(id);
+      return res.json({ message: "Deleted" });
+    } catch (err: any) {
+      return res.status(500).json({ message: "Failed to delete." });
+    }
+  });
+
+  app.delete("/api/directory_leads", async (_req, res) => {
+    try {
+      await storage.clearDirectoryLeads();
+      return res.json({ message: "All directory leads cleared" });
+    } catch (err: any) {
+      return res.status(500).json({ message: "Failed to clear." });
+    }
+  });
+
+  app.get("/api/export/directory/csv", async (_req, res) => {
+    try {
+      const allLeads = await storage.listDirectoryLeads(undefined, 5000);
+      const fields = ["business_name", "phone", "industry", "listing_url", "source_page_url", "domain", "confidence", "notes", "created_at"];
+      const header = fields.join(",");
+      const rows = allLeads.map((lead: any) =>
+        fields.map((f) => {
+          const val = String(lead[f] ?? "").replace(/"/g, '""');
+          return `"${val}"`;
+        }).join(","),
+      );
+      const csv = [header, ...rows].join("\n");
+      res.setHeader("Content-Type", "text/csv");
+      res.setHeader("Content-Disposition", "attachment; filename=directory_leads.csv");
+      return res.send(csv);
+    } catch (err: any) {
+      return res.status(500).json({ message: "CSV export failed." });
+    }
+  });
+
+  app.get("/api/export/directory/json", async (_req, res) => {
+    try {
+      const allLeads = await storage.listDirectoryLeads(undefined, 5000);
+      res.setHeader("Content-Disposition", "attachment; filename=directory_leads.json");
+      return res.json(allLeads);
+    } catch (err: any) {
+      return res.status(500).json({ message: "JSON export failed." });
     }
   });
 
