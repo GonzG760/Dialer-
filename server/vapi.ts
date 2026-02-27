@@ -380,9 +380,13 @@ export async function stopBatch(batchId: number): Promise<void> {
 
 export async function handleVapiWebhook(payload: any): Promise<void> {
   try {
-    const callId = payload.call?.id || payload.id;
-    const status = payload.call?.status || payload.status;
-    const endedReason = payload.call?.endedReason || payload.endedReason;
+    const call = payload.call || {};
+    const callId = call.id || payload.id;
+    const status = call.status || payload.status;
+    const endedReason = call.endedReason || payload.endedReason;
+    const messageType = payload.message?.type || payload.type || "";
+
+    console.log(`VAPI webhook: type=${messageType} callId=${callId} status=${status} endedReason=${endedReason}`);
 
     if (!callId) {
       console.log("VAPI webhook: no call ID, skipping");
@@ -395,49 +399,82 @@ export async function handleVapiWebhook(payload: any): Promise<void> {
       return;
     }
 
-    const mappedStatus = mapVapiOutcome(endedReason || status || "failed");
-
-    await storage.updateCallAttempt(attempt.id, {
-      status: mappedStatus,
-      ended_at: new Date(),
-      transcript: payload.call?.transcript || payload.transcript || null,
-      recording_url: payload.call?.recordingUrl || payload.recordingUrl || null,
-      outcome_code: endedReason || status || null,
+    const patch: any = {
       metadata: JSON.stringify(payload),
-    });
+    };
 
-    const lead = await storage.getCrmLead(attempt.lead_id);
-    if (lead) {
-      await storage.updateCrmLead(lead.id, {
-        lead_status: mappedStatus as any,
-        last_call_at: new Date(),
-        call_attempts: (lead.call_attempts || 0) + 1,
-      });
+    if (status) patch.status = status;
+    if (call.startedAt) patch.started_at = new Date(call.startedAt);
+    if (call.endedAt) patch.ended_at = new Date(call.endedAt);
+    if (endedReason) patch.outcome_code = endedReason;
 
-      if (mappedStatus === "do_not_call") {
-        await storage.addDnc({ phone_e164: lead.phone_e164, reason: "VAPI: " + (endedReason || "user requested"), source: "webhook" });
+    const transcript = call.transcript || payload.transcript ||
+      payload.artifact?.transcript || null;
+    if (transcript) patch.transcript = typeof transcript === "string" ? transcript : JSON.stringify(transcript);
+
+    const recordingUrl = call.recordingUrl || payload.recordingUrl ||
+      payload.artifact?.recordingUrl || null;
+    if (recordingUrl) patch.recording_url = recordingUrl;
+
+    const summary = call.summary || payload.artifact?.summary || null;
+    const structuredData = call.structuredData || payload.artifact?.structuredData || null;
+    if (summary || structuredData) {
+      patch.analysis_json = JSON.stringify({ summary, structuredData });
+    }
+
+    if (call.durationSeconds != null) {
+      patch.duration_sec = call.durationSeconds;
+    } else if (call.startedAt && call.endedAt) {
+      patch.duration_sec = Math.round((new Date(call.endedAt).getTime() - new Date(call.startedAt).getTime()) / 1000);
+    }
+
+    const isTerminal = endedReason || status === "ended" || messageType === "end-of-call-report";
+    if (isTerminal) {
+      const mappedStatus = mapVapiOutcome(endedReason || status || "failed");
+      patch.status = mappedStatus;
+      patch.disposition = mappedStatus;
+      if (!patch.ended_at) patch.ended_at = new Date();
+    }
+
+    await storage.updateCallAttempt(attempt.id, patch);
+
+    if (isTerminal) {
+      const mappedStatus = patch.status;
+      const lead = await storage.getCrmLead(attempt.lead_id);
+      if (lead) {
+        await storage.updateCrmLead(lead.id, {
+          lead_status: mappedStatus as any,
+          last_call_at: new Date(),
+          call_attempts: (lead.call_attempts || 0) + 1,
+        });
+
+        if (mappedStatus === "do_not_call") {
+          await storage.addDnc({ phone_e164: lead.phone_e164, reason: "VAPI: " + (endedReason || "user requested"), source: "webhook" });
+        }
       }
-    }
 
-    const batch = await storage.getBatch(attempt.batch_id);
-    if (batch) {
-      const connected = mappedStatus === "connected" ? (batch.connected || 0) + 1 : batch.connected || 0;
-      await storage.updateBatch(batch.id, {
-        attempted: (batch.attempted || 0) + 1,
-        connected,
-      });
-    }
+      const batch = await storage.getBatch(attempt.batch_id);
+      if (batch) {
+        const connected = ["connected", "booked_meeting", "follow_up"].includes(mappedStatus)
+          ? (batch.connected || 0) + 1 : batch.connected || 0;
+        await storage.updateBatch(batch.id, {
+          attempted: (batch.attempted || 0) + 1,
+          connected,
+        });
+      }
 
-    const runner = activeBatches.get(attempt.batch_id);
-    if (runner) {
-      runner.logs.push({
-        time: new Date().toISOString(),
-        leadId: attempt.lead_id,
-        leadName: lead?.business_name || "Unknown",
-        status: mappedStatus,
-      });
-      runner.inFlight.delete(attempt.lead_id);
-      processNext(attempt.batch_id);
+      const runner = activeBatches.get(attempt.batch_id);
+      if (runner) {
+        const lead = await storage.getCrmLead(attempt.lead_id);
+        runner.logs.push({
+          time: new Date().toISOString(),
+          leadId: attempt.lead_id,
+          leadName: lead?.business_name || "Unknown",
+          status: mappedStatus,
+        });
+        runner.inFlight.delete(attempt.lead_id);
+        processNext(attempt.batch_id);
+      }
     }
   } catch (err) {
     console.error("VAPI webhook processing error:", err);

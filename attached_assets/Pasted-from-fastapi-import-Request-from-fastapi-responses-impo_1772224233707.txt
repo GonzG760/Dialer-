@@ -1,0 +1,76 @@
+from fastapi import Request
+from fastapi.responses import JSONResponse
+from db import update_call_row, upsert_disposition, get_call_row
+
+@app.post("/vapi/webhook")
+async def vapi_webhook(req: Request):
+    """
+    Configure this URL in Vapi Assistant -> Server URL.
+    Receives call status updates + end-of-call report + transcript/recording artifacts.
+    """
+    payload = await req.json()
+
+    # Vapi events typically include a call object.
+    call = payload.get("call") or {}
+    call_id = call.get("id")
+    if not call_id:
+        # still return 200 so Vapi doesn't retry endlessly
+        return JSONResponse({"ok": True, "ignored": True, "reason": "No call.id in payload"})
+
+    event_type = payload.get("type") or payload.get("event") or payload.get("messageType") or "unknown"
+
+    patch = {}
+
+    # status updates
+    if call.get("status"):
+        patch["status"] = call.get("status")
+
+    # ended reason (when call ends)
+    if call.get("endedReason"):
+        patch["ended_reason"] = call.get("endedReason")
+
+    # timestamps / duration if present
+    if call.get("startedAt"):
+        patch["started_at"] = call.get("startedAt")
+    if call.get("endedAt"):
+        patch["ended_at"] = call.get("endedAt")
+    if call.get("durationSeconds") is not None:
+        patch["duration_seconds"] = call.get("durationSeconds")
+
+    # artifacts (transcript/recording/summary often arrive here)
+    artifact = payload.get("artifact") or {}
+    if artifact:
+        if artifact.get("recordingUrl"):
+            patch["recording_url"] = artifact.get("recordingUrl")
+        if artifact.get("transcript"):
+            patch["transcript"] = artifact.get("transcript")
+        if artifact.get("summary"):
+            patch["summary"] = artifact.get("summary")
+        if artifact.get("structuredData"):
+            # store as json string
+            import json
+            patch["structured_data"] = json.dumps(artifact.get("structuredData"))
+
+    # Update DB
+    update_call_row(call_id, patch)
+
+    # Optional: auto-disposition when end-of-call-report arrives
+    # You can define your own logic here
+    if "end-of-call" in event_type or "end" in event_type:
+        # If endedReason suggests do-not-call, mark DNC automatically
+        ended = (call.get("endedReason") or "").lower()
+        dnc = 1 if "do-not-call" in ended or "dnc" in ended else 0
+
+        row = get_call_row(call_id)
+        lead_id = (row or {}).get("lead_id")
+
+        if lead_id:
+            upsert_disposition(
+                lead_id=int(lead_id),
+                call_id=call_id,
+                disposition="completed",
+                notes=f"Auto from webhook. endedReason={call.get('endedReason','')}",
+                dnc=dnc
+            )
+
+    return JSONResponse({"ok": True})

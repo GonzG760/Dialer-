@@ -888,7 +888,7 @@ export async function registerRoutes(
         }, 2000 + Math.random() * 3000);
       }
 
-      return res.json({ call_id: callResponse.id, attempt_id: attempt.id, demo: isDemoMode() });
+      return res.json({ ok: true, call_id: callResponse.id, attempt_id: attempt.id, demo: isDemoMode(), status: "initiated" });
     } catch (err: any) {
       console.error("VAPI call error:", err);
       return res.status(500).json({ message: err.message || "Failed to initiate call.", error_detail: err.message });
@@ -897,11 +897,98 @@ export async function registerRoutes(
 
   app.post("/api/vapi/webhook", async (req, res) => {
     try {
+      console.log("VAPI webhook received:", JSON.stringify(req.body).slice(0, 500));
       await handleVapiWebhook(req.body);
       return res.json({ ok: true });
     } catch (err: any) {
       console.error("Webhook error:", err);
       return res.status(500).json({ message: "Webhook processing failed." });
+    }
+  });
+
+  app.get("/api/vapi/call_status", async (req, res) => {
+    try {
+      const callId = req.query.call_id as string;
+      const attemptId = req.query.attempt_id as string;
+      if (!callId && !attemptId) return res.status(400).json({ ok: false, error: "call_id or attempt_id required" });
+
+      let attempt;
+      if (callId) {
+        attempt = await storage.getCallAttemptByVapiId(callId);
+      }
+      if (!attempt && attemptId) {
+        const attempts = await storage.getCallAttemptsByLead(Number(attemptId));
+        attempt = attempts[0];
+      }
+      if (!attempt) return res.status(404).json({ ok: false, error: "Call not found" });
+
+      const lead = await storage.getCrmLead(attempt.lead_id);
+
+      return res.json({
+        ok: true,
+        call: {
+          id: attempt.id,
+          vapi_call_id: attempt.vapi_call_id,
+          status: attempt.status,
+          disposition: attempt.disposition,
+          started_at: attempt.started_at,
+          ended_at: attempt.ended_at,
+          duration_sec: attempt.duration_sec,
+          transcript: attempt.transcript,
+          recording_url: attempt.recording_url,
+          analysis_json: attempt.analysis_json,
+          outcome_code: attempt.outcome_code,
+          lead_name: lead?.business_name || "Unknown",
+          lead_status: lead?.lead_status,
+        },
+      });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.get("/api/call_analytics", async (_req, res) => {
+    try {
+      const allBatches = await storage.listBatches();
+      const recentBatches = allBatches.slice(0, 50);
+
+      let totalCalls = 0;
+      let connectedCalls = 0;
+      let totalDuration = 0;
+      const statusBreakdown: Record<string, number> = {};
+      const outcomeBreakdown: Record<string, number> = {};
+
+      for (const batch of recentBatches) {
+        const attempts = await storage.getCallAttemptsByBatch(batch.id);
+        totalCalls += attempts.length;
+
+        for (const a of attempts) {
+          const s = a.status || "unknown";
+          statusBreakdown[s] = (statusBreakdown[s] || 0) + 1;
+
+          if (a.outcome_code) {
+            outcomeBreakdown[a.outcome_code] = (outcomeBreakdown[a.outcome_code] || 0) + 1;
+          }
+
+          if (["connected", "booked_meeting", "follow_up", "callback"].includes(s)) {
+            connectedCalls++;
+          }
+
+          if (a.duration_sec) totalDuration += a.duration_sec;
+        }
+      }
+
+      return res.json({
+        total_calls: totalCalls,
+        connected_calls: connectedCalls,
+        connect_rate: totalCalls > 0 ? parseFloat((connectedCalls / totalCalls).toFixed(4)) : 0,
+        total_duration_sec: totalDuration,
+        avg_duration_sec: connectedCalls > 0 ? Math.round(totalDuration / connectedCalls) : 0,
+        status_breakdown: statusBreakdown,
+        outcome_breakdown: outcomeBreakdown,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err.message });
     }
   });
 
@@ -1110,7 +1197,13 @@ export async function registerRoutes(
         batchId: batch.id,
       };
 
-      return res.json({ ok: true });
+      try {
+        await startBatchRunner(batch.id);
+      } catch (batchErr: any) {
+        console.error("Batch runner start error:", batchErr);
+      }
+
+      return res.json({ ok: true, batch_id: batch.id });
     } catch (err: any) {
       return res.status(500).json({ ok: false, error: "Failed to start calling." });
     }
@@ -1120,7 +1213,12 @@ export async function registerRoutes(
     try {
       const campaignId = Number(req.params.id);
       const callState = campaignCallState[campaignId];
-      if (callState) callState.running = false;
+      if (callState) {
+        callState.running = false;
+        if (callState.batchId) {
+          try { await stopBatch(callState.batchId); } catch {}
+        }
+      }
 
       const campaign = await storage.getCampaign(campaignId);
       if (campaign) await storage.updateCampaign(campaignId, { status: "ready" });
@@ -1137,64 +1235,56 @@ export async function registerRoutes(
       const callState = campaignCallState[campaignId];
       if (!callState) return res.json({ ok: true, running: false });
 
-      if (callState.running) {
-        const campaign = await storage.getCampaign(campaignId);
+      const campaign = await storage.getCampaign(campaignId);
+
+      if (callState.running && callState.batchId) {
+        const runner = getBatchRunner(callState.batchId);
+
+        if (runner) {
+          const isRunning = runner.status === "running";
+          const inFlightLeadIds = Array.from(runner.inFlight);
+
+          if (inFlightLeadIds.length > 0) {
+            const currentLead = await storage.getCrmLead(inFlightLeadIds[0]);
+            if (currentLead) callState.currentLead = currentLead;
+          }
+
+          for (const log of runner.logs) {
+            const alreadyLogged = callState.transcript.some(t => t.text.includes(log.leadName) && t.text.includes(log.status));
+            if (!alreadyLogged) {
+              callState.transcript.push({
+                t: Date.now(),
+                who: "system",
+                text: `${log.leadName}: ${log.status}`,
+              });
+            }
+          }
+
+          if (!isRunning && runner.status === "completed") {
+            callState.running = false;
+            if (campaign) await storage.updateCampaign(campaignId, { status: "complete" });
+            callState.transcript.push({ t: Date.now(), who: "system", text: "Queue finished." });
+          }
+        }
+
         if (campaign && campaign.list_id) {
-          const now = Date.now();
-          const elapsed = now - callState.startedAt;
+          const leads = await storage.listCrmLeads(campaign.list_id, undefined, undefined, 2000, 0);
+          const batch = callState.batchId ? await storage.getBatch(callState.batchId) : null;
 
-          if (elapsed - callState._lastLineAt > 2500) {
-            callState._lastLineAt = elapsed;
-            const lines = [
-              "Hi — is this the owner?",
-              "Totally understand. Quick question: are you taking on new jobs right now?",
-              "What area do you usually service?",
-              "If I sent a couple leads this week, would that help?",
-              "Sounds good — I'll follow up by text."
-            ];
-            callState.transcript.push({
-              t: now,
-              who: Math.random() > 0.5 ? "agent" : "lead",
-              text: lines[Math.floor(Math.random() * lines.length)]
-            });
+          let callsToday = 0;
+          let conversations = 0;
+          let appointments = 0;
+          for (const l of leads) {
+            if (l.lead_status !== "new" && l.lead_status !== "queued") callsToday++;
+            if (["connected", "follow_up", "callback", "booked_meeting"].includes(l.lead_status)) conversations++;
+            if (l.lead_status === "booked_meeting") appointments++;
           }
 
-          if (elapsed - callState._lastAdvanceAt > 14000) {
-            callState._lastAdvanceAt = elapsed;
-
-            const outcomes: string[] = ["no_answer", "voicemail", "connected", "booked_meeting", "not_interested"];
-            const outcome = outcomes[Math.floor(Math.random() * outcomes.length)];
-
-            if (callState.currentLead) {
-              await storage.updateCrmLead(callState.currentLead.id, { lead_status: outcome });
-              const updatedCampaign = await storage.getCampaign(campaignId);
-              let newStats: any = {};
-              newStats.calls_today = (updatedCampaign?.calls_today || 0) + 1;
-              if (outcome === "connected") newStats.conversations = (updatedCampaign?.conversations || 0) + 1;
-              if (outcome === "booked_meeting") {
-                newStats.conversations = (updatedCampaign?.conversations || 0) + 1;
-                newStats.appointments = (updatedCampaign?.appointments || 0) + 1;
-              }
-              await storage.updateCampaign(campaignId, newStats);
-            }
-
-            const leads = await storage.listCrmLeads(campaign.list_id, undefined, undefined, 2000, 0);
-            const remaining = leads.filter(l => l.lead_status === "queued" || l.lead_status === "new");
-            callState.currentLead = remaining[0] || null;
-
-            callState.transcript.push({
-              t: now,
-              who: "system",
-              text: callState.currentLead
-                ? `Next up: ${callState.currentLead.business_name}`
-                : "Queue finished."
-            });
-
-            if (!callState.currentLead) {
-              callState.running = false;
-              await storage.updateCampaign(campaignId, { status: "complete" });
-            }
-          }
+          await storage.updateCampaign(campaignId, {
+            calls_today: batch?.attempted || callsToday,
+            conversations,
+            appointments,
+          });
         }
       }
 
@@ -1202,8 +1292,9 @@ export async function registerRoutes(
         ok: true,
         running: !!callState.running,
         currentLead: callState.currentLead || null,
-        transcript: callState.transcript || [],
+        transcript: callState.transcript.slice(-50) || [],
         startedAt: callState.startedAt || null,
+        batchId: callState.batchId,
       });
     } catch (err: any) {
       return res.status(500).json({ ok: false, error: "Status check failed." });

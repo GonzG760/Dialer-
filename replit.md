@@ -94,9 +94,13 @@ A full-stack lead enrichment tool with CRM and VAPI dialer integration. Features
 - `POST /api/batches/:id/stop` - Stop/cancel batch
 
 ### VAPI / Calling
-- `POST /api/vapi/call` - Single call (lead_id)
-- `POST /api/vapi/webhook` - VAPI webhook receiver
-- `GET /api/vapi/config` - Check VAPI configuration
+- `POST /api/vapi/call` - Single call (lead_id). Returns ok, call_id, attempt_id, status. Fails fast with 400 if env vars missing.
+- `POST /api/vapi/webhook` - VAPI webhook receiver. Configure as Server URL in VAPI assistant settings. Handles status updates, end-of-call reports, transcripts, recordings, summaries, structured data, and auto-disposition.
+- `GET /api/vapi/config` - Check VAPI configuration status
+- `GET /api/vapi/diagnostics` - Full VAPI diagnostics (validates API key, lists assistants/phone counts)
+- `GET /api/vapi/list_ids` - List all VAPI assistants and phone numbers (for setup)
+- `GET /api/vapi/call_status?call_id=&attempt_id=` - Poll individual call status, transcript, recording, disposition
+- `GET /api/call_analytics` - Real call analytics derived from call_attempts (total, connected, connect_rate, duration, status/outcome breakdown)
 
 ### Campaigns
 - `GET /api/campaigns` - List all campaigns
@@ -104,9 +108,9 @@ A full-stack lead enrichment tool with CRM and VAPI dialer integration. Features
 - `GET /api/campaigns/:id` - Get campaign + leads
 - `POST /api/campaigns/:id/build` - Build lead list (stub data, creates scrape_list + crm_leads)
 - `POST /api/campaigns/:id/leads/update` - Queue/remove leads
-- `POST /api/campaigns/:id/call/start` - Start simulated calling session
-- `POST /api/campaigns/:id/call/stop` - Stop calling
-- `GET /api/campaigns/:id/call/status` - Polling endpoint for live calling state + transcript
+- `POST /api/campaigns/:id/call/start` - Start calling (uses real VAPI batch runner)
+- `POST /api/campaigns/:id/call/stop` - Stop calling (stops batch runner too)
+- `GET /api/campaigns/:id/call/status` - Polling endpoint for live calling state + transcript (reads from real batch runner logs)
 
 ### DNC
 - `GET /api/dnc` - List DNC entries
