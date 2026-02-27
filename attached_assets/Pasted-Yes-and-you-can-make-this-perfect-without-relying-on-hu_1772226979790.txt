@@ -1,0 +1,340 @@
+Yes — and you can make this “perfect” without relying on humans to label anything by using a hybrid system:
+	•	Deterministic rules first (fast, consistent, debuggable)
+	•	Authoritative crosswalk data (ZIP → city/county mappings)
+	•	AI only as a fallback (when data is missing/ambiguous), and it learns by saving decisions
+
+This is how you get “ZoomInfo-ish territory intelligence” without it becoming brittle.
+
+Below is the exact build approach + code you can drop into your Replit FastAPI app.
+
+⸻
+
+The data sources you should leverage (one-time downloads)
+	1.	San Diego County ZIP regional boundaries (includes “North Coastal / North Inland / etc.”) — perfect for territory grouping.  ￼
+	2.	ZIP → County crosswalk:
+	•	HUD USPS crosswalk (ZIP ↔ County)  ￼
+	•	or Census ZCTA → County relationship file info  ￼
+	3.	Optional: ZIP→City list reference (not as authoritative as USPS/HUD, but usable for hints).  ￼
+
+⸻
+
+A) What to implement in your app
+
+1) Auto-label on lead creation/import
+
+When a lead comes in with address/city/zip, auto-fill:
+	•	city
+	•	county
+	•	territory (ex: “North County Coastal”, “North County Inland”, “Central SD”, etc.)
+	•	city_group (ex: “North County”)
+	•	zip_group (ex: “920xx North County cluster”)
+
+2) Store the labeling decision
+
+Every time the system labels a lead, log:
+	•	what inputs it used (city/zip/address)
+	•	what output it chose (territory/county/city_group)
+	•	confidence
+	•	whether it was AI-assisted
+
+That way it “learns” because you can later:
+	•	retrain rules
+	•	override mappings
+	•	improve accuracy over time
+
+⸻
+
+B) DB changes (simple + very useful)
+
+Add columns to leads:
+	•	city_group TEXT
+	•	zip_group TEXT
+	•	label_source TEXT (rules|crosswalk|ai|manual)
+	•	label_confidence REAL
+
+You already have city/county/zip/territory — these additions make it manager-usable.
+
+⸻
+
+C) Drop-in code: Territory + County Labeler (rules + crosswalk + AI fallback)
+
+1) labeler.py (NEW)
+
+This does:
+	•	parse city/state/zip
+	•	look up county from a crosswalk CSV
+	•	map territory from your territory rules JSON
+	•	fallback to AI classification if still unknown
+
+import csv
+import json
+import os
+from typing import Dict, Any, Optional, Tuple
+
+# ---------- Config paths ----------
+COUNTY_CROSSWALK_CSV = os.getenv("ZIP_COUNTY_CSV", "data/zip_county.csv")
+TERRITORY_RULES_JSON = os.getenv("TERRITORY_RULES_JSON", "data/territory_rules.json")
+
+def _load_json(path: str) -> Dict[str, Any]:
+    with open(path, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+def _normalize_zip(z: str) -> str:
+    z = (z or "").strip()
+    if len(z) >= 5 and z[:5].isdigit():
+        return z[:5]
+    return ""
+
+def _normalize_city(c: str) -> str:
+    return (c or "").strip().lower()
+
+def _load_zip_to_county(path: str) -> Dict[str, Dict[str, str]]:
+    """
+    Expects CSV with headers like: zip,county,state,city(optional)
+    """
+    out = {}
+    if not os.path.exists(path):
+        return out
+    with open(path, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for r in reader:
+            z = _normalize_zip(r.get("zip", ""))
+            if not z:
+                continue
+            out[z] = {
+                "county": (r.get("county") or "").strip(),
+                "state": (r.get("state") or "").strip(),
+                "city": (r.get("city") or "").strip(),
+            }
+    return out
+
+ZIP_TO_COUNTY = _load_zip_to_county(COUNTY_CROSSWALK_CSV)
+
+# territory_rules.json format example (you control this)
+# {
+#   "city_groups": {
+#      "north_county": ["carlsbad","encinitas","vista","oceanside","san marcos","escondido","solana beach","del mar","poway"]
+#   },
+#   "territories": [
+#     {"name":"North County Coastal","zip_prefixes":["92007","92008","92009","92010","92011","92014","92024"],"cities":["encinitas","carlsbad","solana beach","del mar","oceanside"]},
+#     {"name":"North County Inland","zip_prefixes":["92025","92026","92027","92028","92029","92036","92054","92056","92057","92058","92069","92078"],"cities":["escondido","san marcos","vista"]}
+#   ],
+#   "zip_groups": [
+#     {"name":"NorthCounty_920xx","prefix":"920"},
+#     {"name":"CentralSD_921xx","prefix":"921"},
+#     {"name":"SouthBay_919xx","prefix":"919"}
+#   ]
+# }
+RULES = _load_json(TERRITORY_RULES_JSON) if os.path.exists(TERRITORY_RULES_JSON) else {"city_groups": {}, "territories": [], "zip_groups": []}
+
+def label_from_rules(city: str, zip5: str) -> Dict[str, Any]:
+    city_l = _normalize_city(city)
+    out = {
+        "territory": "",
+        "city_group": "",
+        "zip_group": "",
+        "label_source": "",
+        "label_confidence": 0.0
+    }
+
+    # zip_group (fast)
+    for zg in RULES.get("zip_groups", []):
+        pref = (zg.get("prefix") or "").strip()
+        if pref and zip5.startswith(pref):
+            out["zip_group"] = zg.get("name", "")
+            out["label_source"] = out["label_source"] or "rules"
+            out["label_confidence"] = max(out["label_confidence"], 0.65)
+
+    # city_group
+    for group_name, cities in (RULES.get("city_groups") or {}).items():
+        if city_l and city_l in [c.lower() for c in cities]:
+            out["city_group"] = group_name
+            out["label_source"] = out["label_source"] or "rules"
+            out["label_confidence"] = max(out["label_confidence"], 0.75)
+            break
+
+    # territory
+    for t in RULES.get("territories", []):
+        zlist = [(_normalize_zip(z)) for z in (t.get("zip_prefixes") or [])]
+        clist = [c.lower() for c in (t.get("cities") or [])]
+        if zip5 and zip5 in zlist:
+            out["territory"] = t.get("name", "")
+            out["label_source"] = out["label_source"] or "rules"
+            out["label_confidence"] = max(out["label_confidence"], 0.85)
+            break
+        if city_l and city_l in clist:
+            out["territory"] = t.get("name", "")
+            out["label_source"] = out["label_source"] or "rules"
+            out["label_confidence"] = max(out["label_confidence"], 0.80)
+            break
+
+    return out
+
+def lookup_county(zip5: str) -> Tuple[str, str]:
+    """
+    returns (county, state) from crosswalk
+    """
+    if not zip5:
+        return ("", "")
+    r = ZIP_TO_COUNTY.get(zip5)
+    if not r:
+        return ("", "")
+    return (r.get("county",""), r.get("state",""))
+
+def label_lead(city: str, zip_code: str, state: str = "") -> Dict[str, Any]:
+    zip5 = _normalize_zip(zip_code)
+    out = label_from_rules(city, zip5)
+
+    # Fill county/state from crosswalk if missing
+    county, cw_state = lookup_county(zip5)
+    out["county"] = county
+    out["state"] = state or cw_state
+
+    if out["label_source"] == "":
+        # No rule match; still mark source if county came from crosswalk
+        if county:
+            out["label_source"] = "crosswalk"
+            out["label_confidence"] = 0.55
+
+    return out
+
+
+⸻
+
+2) Add AI fallback (optional but powerful)
+
+If you want AI to “understand city groups” automatically when rules don’t match, do this:
+
+ai_labeler.py (NEW)
+
+(Uses OpenAI API — you plug your key. This is just the logic.)
+
+import os
+import json
+import httpx
+from typing import Dict, Any, List
+
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
+
+async def ai_classify_territory(payload: Dict[str, Any], choices: List[str]) -> Dict[str, Any]:
+    """
+    payload includes: city, zip, state, industry, address, existing rules output
+    choices: allowed territory names + city group labels you want the model to select from
+    """
+    if not OPENAI_API_KEY:
+        return {"ok": False, "error": "Missing OPENAI_API_KEY"}
+
+    system = "You are a precise territory classifier. Only choose from the provided choices. Return strict JSON."
+    user = {
+        "task": "Classify this lead into a territory and city_group using the provided choices. If unsure, choose 'unknown'.",
+        "lead": payload,
+        "choices": choices
+    }
+
+    resp_format = {"type": "json_schema", "json_schema": {
+        "name": "territory_classification",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "territory": {"type": "string"},
+                "city_group": {"type": "string"},
+                "confidence": {"type": "number"},
+                "reason": {"type": "string"}
+            },
+            "required": ["territory","city_group","confidence","reason"],
+            "additionalProperties": False
+        }
+    }}
+
+    req = {
+        "model": OPENAI_MODEL,
+        "input": [
+            {"role":"system","content":[{"type":"text","text":system}]},
+            {"role":"user","content":[{"type":"text","text":json.dumps(user)}]}
+        ],
+        "response_format": resp_format
+    }
+
+    async with httpx.AsyncClient(timeout=40) as client:
+        r = await client.post(
+            "https://api.openai.com/v1/responses",
+            headers={"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type":"application/json"},
+            json=req
+        )
+        data = r.json()
+        if r.status_code >= 400:
+            return {"ok": False, "error": data}
+
+        out_text = data["output"][0]["content"][0]["text"]
+        return {"ok": True, "result": json.loads(out_text)}
+
+Key point: AI chooses from your territory choices. It’s controlled, consistent, and “learnable”.
+
+⸻
+
+3) Wire labeling into lead creation
+
+In your POST /leads or import flow, after you parse city/zip:
+
+from labeler import label_lead
+# optionally
+# from ai_labeler import ai_classify_territory
+
+# ...
+labels = label_lead(city=city, zip_code=zipc, state=state)
+
+# apply
+row["county"] = row.get("county") or labels.get("county","")
+row["state"]  = row.get("state") or labels.get("state","")
+row["territory"]  = row.get("territory") or labels.get("territory","")
+row["city_group"] = row.get("city_group") or labels.get("city_group","")
+row["zip_group"]  = row.get("zip_group") or labels.get("zip_group","")
+row["label_source"] = labels.get("label_source","")
+row["label_confidence"] = labels.get("label_confidence",0.0)
+
+If territory is still empty, call AI fallback and store the result (and optionally append it into your rules file later via an admin UI).
+
+⸻
+
+D) “Use web search to make it perfect”
+
+Inside your product, you don’t want to live-web-search for every lead (slow, unreliable, and costly). Instead:
+
+✅ Use web search once to obtain authoritative crosswalks and regional definitions (like the San Diego County HHSA regional ZIP map)  ￼
+✅ Store them locally (CSV/JSON)
+✅ Use AI to fill gaps and learn over time
+
+That’s how you get “updated model intelligence” without making the system fragile.
+
+⸻
+
+E) What I recommend for your specific example (North County)
+
+For San Diego, you can bootstrap “North County Coastal/Inland” using:
+	•	County PDF ZIP regions (North Coastal / North Inland, etc.)  ￼
+	•	Then layer your own business logic:
+	•	“North County” city group: Oceanside, Carlsbad, Encinitas, Vista, San Marcos, Escondido, Solana Beach, Del Mar, Poway (starter list; you can tune)  ￼
+
+⸻
+
+F) Next step: I can generate your territory_rules.json starter
+
+If you tell me the territories you want in your app (example):
+	•	North County Coastal
+	•	North County Inland
+	•	Central SD
+	•	South Bay
+	•	East County
+
+…I’ll output a clean starter territory_rules.json + the admin endpoint to edit it from your UI.
+
+Also: do you want territory to be:
+	1.	sales territory (your internal segmentation), or
+	2.	geo region (objective map segmentation like HHSA regions)?
+
+Most teams do both:
+	•	geo_region (objective)
+	•	territory (sales ownership)
+
+If you want that, I’ll adjust the schema and labeler in one pass.

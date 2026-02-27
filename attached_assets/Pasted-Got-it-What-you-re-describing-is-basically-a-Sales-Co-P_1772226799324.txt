@@ -1,0 +1,378 @@
+Got it. What you’re describing is basically a “Sales Co-Pilot + Smart Prospecting” layer on top of your dialer/mini-CRM:
+	1.	Behavior cloning / playbook cloning: learn what top reps do (sequence, timing, talk tracks, follow-ups, dispositions) and nudge or automate those actions for other reps.
+	2.	AI Search tab: “find me leads like the ones that convert,” using your own historical outcomes + similar-company patterns.
+	3.	Learning loop: each call/disposition/referral improves recommendations over time.
+
+Below is a clean architecture that stays simple, respects compliance, and is very buildable in Replit.
+
+⸻
+
+1) “Virtual Clone” of successful agent actions (without being creepy or risky)
+
+What to clone (high leverage, low risk)
+
+Instead of trying to copy someone’s exact personality, clone work patterns:
+
+Activity patterns
+	•	Best time-of-day and day-of-week for connects and demos (by industry/territory)
+	•	of attempts before “dead”
+	•	Follow-up cadence (same day / 24h / 3d / 7d)
+	•	When to leave voicemail, when not to
+	•	Best “next step” triggers (send link vs propose times vs ask qualifying question)
+
+Conversation patterns (from transcripts/summaries)
+	•	Top opening lines that correlate with “Interested” or “Demo Booked”
+	•	The 3–5 questions that predict demo conversion
+	•	Objection handling snippets that lead to continuation
+	•	Call wrap-up language that yields a booked time
+
+What it outputs (simple)
+	•	Next Best Action: “Call again tomorrow 9–11,” “Text link,” “Mark DNC,” “Move to demo booked”
+	•	Suggested Script tailored to industry/territory based on what worked
+	•	Auto Follow-up drafts (text/email) based on rep’s winning patterns
+
+⸻
+
+2) Data you already have that makes this possible
+
+You already store:
+	•	calls (status, duration, ended reason, transcript/summary)
+	•	dispositions (interested, demo_booked, dnc, etc.)
+	•	lead attributes (industry, city, zip, territory, list, owner)
+
+That’s enough to start.
+
+Add just two more fields (minimum viable intelligence)
+
+In dispositions add:
+	•	outcome_score (0–100)
+	•	reason_code (enum: price, timing, not decision maker, competitor, no need, etc.)
+
+This makes learning much easier and lets AI search “why we win/lose.”
+
+⸻
+
+3) AI Search tab: “Find more ideal fits like past winners”
+
+You want queries like:
+	•	“Show me 100 businesses in North County that look like the ones that booked demos.”
+	•	“Find solar installers similar to our best converting segment.”
+	•	“In this list, rank leads by probability to book.”
+
+How it works (without needing ZoomInfo)
+
+Two phases:
+	1.	Candidate sourcing (directory scraping, Google Maps exports, purchased lists, your own data)
+	2.	Ranking + insights using your outcomes history
+
+Minimum viable ranking model
+
+Start with a simple scoring model that’s explainable:
+	•	Industry match strength
+	•	Territory fit (zip/city/county)
+	•	Company size proxy (site signals, review count if available, number of locations)
+	•	Prior segment conversion rate
+	•	Rep performance adjustment (optional)
+
+Then later you can add embeddings.
+
+⸻
+
+4) “Learning over time” loop (the flywheel)
+
+Every time a rep logs:
+	•	disposition + notes
+	•	meeting booked
+	•	not interested reason
+	•	DNC
+	•	follow-up success
+
+…you feed it back into:
+	•	segment conversion stats
+	•	scoring weights
+	•	suggested next actions
+	•	suggested talk tracks
+
+This becomes your AI Insight Engine.
+
+⸻
+
+Implementation plan (concrete, minimal, scalable)
+
+A) Add a new table: insights_events
+
+Logs agent actions so the system learns behavior patterns.
+
+Schema
+	•	lead_id
+	•	call_id
+	•	owner
+	•	event_type (call_attempt, disposition_set, follow_up_scheduled, demo_booked, note_added)
+	•	event_value (JSON)
+	•	created_at
+
+This lets you train “what winners do next.”
+
+B) Add endpoints
+
+1) /ai/next_best_action
+
+Input: lead_id
+Output: recommended action + reason + confidence
+
+2) /ai/script_suggestion
+
+Input: lead_id, stage
+Output: opening + 3 qualifying questions + objection responses (based on your win patterns)
+
+3) /ai/search
+
+Input: query + filters
+Output: ranked leads with reasons (“North County match + similar to demo booked leads in detailing”)
+
+⸻
+
+C) How to do the AI part (safely and cleanly)
+
+You have two AI tasks:
+	1.	Text intelligence (summaries, reason codes, suggested scripts)
+	2.	Similarity search + ranking (“find leads like winners”)
+
+Recommended approach
+	•	Use OpenAI for structured extraction + suggestions.
+	•	Use embeddings + a tiny vector store for similarity later.
+
+Because you’re in Replit, simplest is:
+	•	SQLite for structured history
+	•	Optional: chromadb or faiss for embeddings when ready
+
+⸻
+
+Code: Minimal AI “Next Best Action” + “Search” endpoints (drop-in)
+
+Below is a framework that doesn’t require embeddings yet. It uses your DB stats and simple rules + an LLM call hook you can enable when you’re ready.
+
+1) ai_engine.py (new)
+
+import sqlite3
+from typing import Dict, Any, List
+
+DB_PATH = "leads.db"
+
+PIPELINE_ORDER = ["new","contacted","interested","follow_up","demo_booked","closed_won","closed_lost","not_interested","dnc"]
+
+def _q(sql: str, params=()):
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    cur = con.cursor()
+    cur.execute(sql, params)
+    rows = cur.fetchall()
+    con.close()
+    return [dict(r) for r in rows]
+
+def segment_stats(filters: Dict[str, str]) -> Dict[str, Any]:
+    # Calculate conversion rates per segment from your data
+    where = []
+    params = []
+
+    for k in ["industry","city","zip","territory","list_name","county","owner"]:
+        v = (filters.get(k) or "").strip()
+        if v:
+            where.append(f"COALESCE({k},'') = ?")
+            params.append(v)
+
+    where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+
+    # calls connected rate
+    calls = _q(f"""
+        SELECT
+          COUNT(*) as total_calls,
+          SUM(CASE WHEN started_at IS NOT NULL OR COALESCE(duration_seconds,0) > 0 THEN 1 ELSE 0 END) as connected,
+          SUM(CASE WHEN COALESCE(duration_seconds,0) >= 30 THEN 1 ELSE 0 END) as qualified
+        FROM calls
+        {where_sql}
+    """, tuple(params))
+    calls = calls[0] if calls else {"total_calls":0,"connected":0,"qualified":0}
+
+    # demo booked rate (based on leads stage)
+    demos = _q(f"""
+        SELECT
+          COUNT(*) as total_leads,
+          SUM(CASE WHEN COALESCE(pipeline_stage,'new')='demo_booked' THEN 1 ELSE 0 END) as demo_booked,
+          SUM(CASE WHEN COALESCE(pipeline_stage,'new')='closed_won' THEN 1 ELSE 0 END) as won
+        FROM leads
+        {where_sql}
+    """, tuple(params))
+    demos = demos[0] if demos else {"total_leads":0,"demo_booked":0,"won":0}
+
+    def rate(n, d):
+        return (n / d) if d else 0.0
+
+    return {
+        "calls": calls,
+        "leads": demos,
+        "rates": {
+            "connect_rate": rate(calls["connected"], calls["total_calls"]),
+            "qualified_rate": rate(calls["qualified"], calls["total_calls"]),
+            "demo_rate": rate(demos["demo_booked"], demos["total_leads"]),
+            "win_rate": rate(demos["won"], demos["total_leads"]),
+        }
+    }
+
+def next_best_action(lead: Dict[str, Any]) -> Dict[str, Any]:
+    stage = (lead.get("pipeline_stage") or "new").strip()
+    dnc = int(lead.get("dnc") or 0)
+    phone = (lead.get("phone_e164") or lead.get("phone") or "").strip()
+
+    if dnc == 1:
+        return {"action":"do_not_call", "reason":"Lead is marked DNC", "confidence":1.0}
+
+    if not phone:
+        return {"action":"enrich_contact", "reason":"No phone number available", "confidence":0.9}
+
+    # Light heuristic suggestions
+    if stage in ["new"]:
+        return {"action":"call_now", "reason":"New lead with phone; first touch recommended", "confidence":0.75}
+
+    if stage in ["contacted","follow_up"]:
+        return {"action":"schedule_follow_up", "reason":"Already contacted; set follow-up + call window", "confidence":0.7}
+
+    if stage == "interested":
+        return {"action":"book_demo", "reason":"Marked interested; propose demo times and lock next step", "confidence":0.85}
+
+    if stage == "demo_booked":
+        return {"action":"prep_demo", "reason":"Demo booked; send confirmation and agenda", "confidence":0.9}
+
+    if stage in ["not_interested","closed_lost"]:
+        return {"action":"cool_off", "reason":"Not interested/lost; avoid over-contacting", "confidence":0.8}
+
+    return {"action":"review", "reason":"No clear recommendation; review activity", "confidence":0.5}
+
+def search_ranked_leads(query: str, filters: Dict[str, str], limit: int = 50) -> List[Dict[str, Any]]:
+    # Simple search + ranking by segment stats (no embeddings yet)
+    where = []
+    params = []
+
+    # keyword search across key fields
+    q = (query or "").strip()
+    if q:
+        like = f"%{q}%"
+        where.append("(business_name LIKE ? OR industry LIKE ? OR city LIKE ? OR county LIKE ? OR zip LIKE ?)")
+        params += [like, like, like, like, like]
+
+    for k in ["industry","city","zip","territory","list_name","county","owner"]:
+        v = (filters.get(k) or "").strip()
+        if v:
+            where.append(f"COALESCE({k},'') = ?")
+            params.append(v)
+
+    where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+
+    rows = _q(f"""
+        SELECT *
+        FROM leads
+        {where_sql}
+        ORDER BY created_at DESC
+        LIMIT ?
+    """, tuple(params + [limit]))
+
+    # Score: prioritize leads in good segments + not DNC + not already demo booked
+    # Segment stats used as a boost
+    seg = segment_stats({k: filters.get(k,"") for k in filters})
+    demo_rate = seg["rates"]["demo_rate"]
+
+    ranked = []
+    for r in rows:
+        score = 0.0
+        if int(r.get("dnc") or 0) == 1:
+            score -= 10
+        if (r.get("phone_e164") or r.get("phone")):
+            score += 2
+        stage = (r.get("pipeline_stage") or "new")
+        if stage == "demo_booked":
+            score -= 1
+        if stage == "new":
+            score += 1
+        # boost by segment demo rate
+        score += demo_rate * 5.0
+
+        r["_score"] = round(score, 3)
+        r["_why"] = f"Segment demo-rate boost={round(demo_rate,3)}; phone={'yes' if (r.get('phone_e164') or r.get('phone')) else 'no'}; stage={stage}"
+        ranked.append(r)
+
+    ranked.sort(key=lambda x: x["_score"], reverse=True)
+    return ranked
+
+2) Add AI endpoints to main.py
+
+from fastapi import Body
+from fastapi.responses import JSONResponse
+from db import get_lead
+from ai_engine import next_best_action, search_ranked_leads
+
+@app.get("/ai/next_best_action")
+def ai_next_best_action(lead_id: int):
+    lead = get_lead(lead_id)
+    if not lead:
+        return JSONResponse({"ok": False, "error": "Lead not found"}, status_code=404)
+    rec = next_best_action(lead)
+    return {"ok": True, "lead_id": lead_id, "recommendation": rec}
+
+@app.post("/ai/search")
+def ai_search(payload: dict = Body(...)):
+    query = payload.get("query","")
+    filters = payload.get("filters",{}) or {}
+    limit = int(payload.get("limit",50) or 50)
+    results = search_ranked_leads(query=query, filters=filters, limit=limit)
+    return {"ok": True, "count": len(results), "results": results}
+
+This gives you the Search Tab backend today. You can layer embeddings later.
+
+⸻
+
+5) How to “clone top reps” in a way that actually improves close rates
+
+Once this is running, add:
+	•	a “Top performer” filter (owner = rep)
+	•	compute per-rep demo rate and win rate
+	•	identify best sequences and best call windows
+	•	then generate “rep playbooks” that other reps can apply
+
+Example “Virtual Clone” output
+	•	“Rep A books demos by calling 9–11am, asking Q1/Q2/Q3, then proposing two time slots.”
+	•	“Rep B gets connects on Wednesday; use those windows.”
+	•	“When endedReason=voicemail, Rep A waits 24h, then texts.”
+
+That’s the clone. Not creepy. Just winning behaviors.
+
+⸻
+
+6) What I’d build next for you (still simple)
+
+If you want this to feel like magic:
+
+A) Add “AI Insights” panel on lead view
+	•	Next Best Action
+	•	Suggested opener and 3 best questions for that segment
+	•	“Similar wins” (show 3 demo-booked leads in same industry/territory)
+
+B) Add “Smart List Builder”
+	•	“Create list from winners”: pick industry + territory + min score
+	•	export results
+
+C) Add Embeddings (phase 2)
+	•	store embedding vectors for:
+	•	business_name + industry + city + notes + summary
+	•	call summaries for won/demo booked
+	•	search: “find companies like these wins”
+
+⸻
+
+Quick question (so I wire it exactly right)
+
+When you say “North County,” do you want that represented as:
+	•	a territory label manually assigned (North County)
+	•	or computed from zip sets (920xx etc)
+	•	or city groups (Carlsbad, Vista, Oceanside, Encinitas…)
+
+If you tell me which, I’ll give you the exact territory mapping code so your AI search automatically understands it.

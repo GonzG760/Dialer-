@@ -3,16 +3,18 @@ import { type Server } from "http";
 import { storage, makeFingerprint } from "./storage";
 import { enrichOne, enrichMany } from "./scraper";
 import { scrapeDirectory } from "./scraper-directory";
-import { scrapeRequestSchema, bulkScrapeRequestSchema, directoryScrapeRequestSchema } from "@shared/schema";
+import { scrapeRequestSchema, bulkScrapeRequestSchema, directoryScrapeRequestSchema, PIPELINE_STAGES } from "@shared/schema";
 import type { EnrichResult, InsertDirectoryLead, InsertCrmLead, CrmLead } from "@shared/schema";
-import { callAttempts } from "@shared/schema";
+import { callAttempts, crmLeads } from "@shared/schema";
 import { db } from "./db";
-import { desc } from "drizzle-orm";
+import { desc, eq, ilike, or, sql } from "drizzle-orm";
 import { parsePhoneNumber, isValidPhoneNumber } from "libphonenumber-js";
 import {
   makeCall, isDemoMode, startBatchRunner, pauseBatch, resumeBatch, stopBatch,
   getBatchRunner, handleVapiWebhook, simulateDemoOutcome, getVapiDiagnostics,
 } from "./vapi";
+import { labelLead, applyLabels } from "./labeler";
+import { nextBestAction, searchRankedLeads, segmentStats } from "./ai-engine";
 
 function normalizePhone(raw: string): { e164: string; valid: boolean } {
   if (!raw || raw.trim().length < 7) return { e164: "", valid: false };
@@ -499,6 +501,8 @@ export async function registerRoutes(
         const hasEnrich = !!(lead.website || lead.address || lead.category || lead.city || lead.state || lead.zip);
         const enrichStatus = hasEnrich ? "partial" : "none";
 
+        const ingestLabels = labelLead(lead.city || "", lead.zip || "", lead.state || "");
+
         const crmData: InsertCrmLead = {
           list_id: listId!,
           business_name: bn,
@@ -509,11 +513,18 @@ export async function registerRoutes(
           website: lead.website || null,
           address: lead.address || null,
           city: lead.city || null,
-          state: lead.state || null,
+          state: lead.state || ingestLabels.state || null,
           zip: lead.zip || null,
+          county: lead.county || ingestLabels.county || null,
           category: lead.category || null,
           tags: "[]",
           lead_status: "new",
+          pipeline_stage: "new",
+          territory: lead.territory || ingestLabels.territory || null,
+          city_group: ingestLabels.city_group || null,
+          zip_group: ingestLabels.zip_group || null,
+          label_source: ingestLabels.label_source || null,
+          label_confidence: ingestLabels.label_confidence || null,
           notes: null,
           fingerprint: fp,
           enrichment_status: enrichStatus,
@@ -818,6 +829,305 @@ export async function registerRoutes(
       return res.send(csv);
     } catch (err: any) {
       return res.status(500).json({ message: "CSV export failed." });
+    }
+  });
+
+  // ==================== LEAD TIMELINE ====================
+
+  app.get("/api/crm-leads/:id/timeline", async (req, res) => {
+    try {
+      const id = parseInt(req.params.id, 10);
+      const lead = await storage.getCrmLead(id);
+      if (!lead) return res.status(404).json({ ok: false, error: "Lead not found" });
+
+      const calls = await storage.getCallAttemptsByLead(id);
+
+      const nba = nextBestAction(lead);
+
+      return res.json({
+        ok: true,
+        lead,
+        calls,
+        next_best_action: nba,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: "Failed to load timeline" });
+    }
+  });
+
+  // ==================== PIPELINE STAGE ====================
+
+  app.post("/api/crm-leads/:id/stage", async (req, res) => {
+    try {
+      const id = parseInt(req.params.id, 10);
+      const { pipeline_stage, next_follow_up_at, meeting_booked_at, meeting_link, meeting_notes } = req.body;
+
+      const stage = (pipeline_stage || "").trim();
+      if (!PIPELINE_STAGES.includes(stage as any)) {
+        return res.status(400).json({ ok: false, error: `Invalid stage. Must be one of: ${PIPELINE_STAGES.join(", ")}` });
+      }
+
+      const lead = await storage.getCrmLead(id);
+      if (!lead) return res.status(404).json({ ok: false, error: "Lead not found" });
+
+      const patch: any = { pipeline_stage: stage };
+
+      if (next_follow_up_at) {
+        patch.next_followup_at = new Date(next_follow_up_at);
+      }
+
+      if (stage === "demo_booked") {
+        if (meeting_booked_at) patch.meeting_booked_at = new Date(meeting_booked_at);
+        if (meeting_link) patch.meeting_link = meeting_link;
+        if (meeting_notes) patch.meeting_notes = meeting_notes;
+      }
+
+      if (stage === "dnc") {
+        patch.lead_status = "do_not_call";
+        if (lead.phone_e164) {
+          await storage.addDnc({ phone_e164: lead.phone_e164, reason: "Pipeline stage set to DNC", source: "pipeline" });
+        }
+      }
+
+      if (stage === "contacted" && lead.pipeline_stage === "new") {
+        patch.lead_status = lead.lead_status === "new" ? "connected" : lead.lead_status;
+      }
+
+      const updated = await storage.updateCrmLead(id, patch);
+      return res.json({ ok: true, lead: updated });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: "Failed to update stage" });
+    }
+  });
+
+  // ==================== LEAD NOTES ====================
+
+  app.post("/api/crm-leads/:id/note", async (req, res) => {
+    try {
+      const id = parseInt(req.params.id, 10);
+      const lead = await storage.getCrmLead(id);
+      if (!lead) return res.status(404).json({ ok: false, error: "Lead not found" });
+
+      const note = (req.body.note || "").trim();
+      if (!note) return res.status(400).json({ ok: false, error: "Note required" });
+
+      await storage.createCallAttempt({
+        batch_id: 0,
+        lead_id: id,
+        vapi_call_id: req.body.call_id || null,
+        provider: "manual",
+        status: "note",
+        disposition: "note",
+        notes: note,
+        duration_sec: null,
+        transcript: null,
+        recording_url: null,
+        analysis_json: null,
+        outcome_code: "note",
+        metadata: null,
+      });
+
+      const updates: any = { notes: note };
+      if (req.body.follow_up_at) {
+        updates.next_followup_at = new Date(req.body.follow_up_at);
+      }
+      if (req.body.dnc && lead.phone_e164) {
+        updates.lead_status = "do_not_call";
+        updates.pipeline_stage = "dnc";
+        await storage.addDnc({ phone_e164: lead.phone_e164, reason: `Note: ${note}`, source: "manual" });
+      }
+
+      await storage.updateCrmLead(id, updates);
+      return res.json({ ok: true });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: "Failed to add note" });
+    }
+  });
+
+  // ==================== TEAM CALL LOG ====================
+
+  app.get("/api/calls", async (req, res) => {
+    try {
+      const { list_name, territory, owner, industry, city, zip: zipc, status, start, end, limit: limitStr } = req.query as Record<string, string | undefined>;
+      const limit = parseInt(limitStr || "200", 10);
+
+      let allAttempts = await db.select().from(callAttempts).orderBy(desc(callAttempts.started_at)).limit(5000);
+
+      const hasLeadFilters = !!(list_name || territory || owner || industry || city || zipc || status);
+      if (hasLeadFilters) {
+        const allLeads = await db.select().from(crmLeads);
+        const leadMap = new Map(allLeads.map(l => [l.id, l]));
+
+        const lists = await storage.listLists();
+        const listNameToId = new Map(lists.map(l => [l.name, l.id]));
+
+        allAttempts = allAttempts.filter(a => {
+          const lead = leadMap.get(a.lead_id);
+          if (!lead) return false;
+          if (list_name) {
+            const targetListId = listNameToId.get(list_name);
+            if (targetListId === undefined || lead.list_id !== targetListId) return false;
+          }
+          if (territory && (lead.territory || "") !== territory) return false;
+          if (owner && (lead.owner || "") !== owner) return false;
+          if (industry && (lead.category || "") !== industry) return false;
+          if (city && (lead.city || "") !== city) return false;
+          if (zipc && (lead.zip || "") !== zipc) return false;
+          if (status && a.status !== status) return false;
+          return true;
+        });
+      }
+
+      if (start) {
+        const startDate = new Date(start);
+        allAttempts = allAttempts.filter(a => a.started_at && new Date(a.started_at) >= startDate);
+      }
+      if (end) {
+        const endDate = new Date(end);
+        endDate.setDate(endDate.getDate() + 1);
+        allAttempts = allAttempts.filter(a => a.started_at && new Date(a.started_at) < endDate);
+      }
+
+      const allLeads = await db.select().from(crmLeads);
+      const leadMap = new Map(allLeads.map(l => [l.id, l]));
+
+      const calls = allAttempts.slice(0, limit).map(a => {
+        const lead = leadMap.get(a.lead_id);
+        return {
+          ...a,
+          lead_name: lead?.business_name || "",
+          lead_phone: lead?.phone_e164 || "",
+          lead_city: lead?.city || "",
+          lead_state: lead?.state || "",
+          lead_industry: lead?.category || "",
+          lead_owner: lead?.owner || "",
+          lead_territory: lead?.territory || "",
+        };
+      });
+
+      return res.json({ ok: true, calls, total: allAttempts.length });
+    } catch (err: any) {
+      console.error("Calls log error:", err);
+      return res.status(500).json({ ok: false, error: "Failed to load calls" });
+    }
+  });
+
+  // ==================== PIPELINE ====================
+
+  app.get("/api/pipeline", async (req, res) => {
+    try {
+      const { list_name, territory, owner, industry, city, zip: zipc } = req.query as Record<string, string | undefined>;
+
+      let allLeads = await db.select().from(crmLeads);
+
+      if (list_name) {
+        const lists = await storage.listLists();
+        const target = lists.find(l => l.name === list_name);
+        if (target) {
+          allLeads = allLeads.filter(l => l.list_id === target.id);
+        }
+      }
+      if (territory) allLeads = allLeads.filter(l => (l.territory || "") === territory);
+      if (owner) allLeads = allLeads.filter(l => (l.owner || "") === owner);
+      if (industry) allLeads = allLeads.filter(l => (l.category || "") === industry);
+      if (city) allLeads = allLeads.filter(l => (l.city || "") === city);
+      if (zipc) allLeads = allLeads.filter(l => (l.zip || "") === zipc);
+
+      const stageCounts: Record<string, number> = {};
+      for (const lead of allLeads) {
+        const stage = lead.pipeline_stage || "new";
+        stageCounts[stage] = (stageCounts[stage] || 0) + 1;
+      }
+
+      const stages = Object.entries(stageCounts)
+        .map(([stage, count]) => ({ stage, count }))
+        .sort((a, b) => b.count - a.count);
+
+      const demoBookedLeads = allLeads
+        .filter(l => (l.pipeline_stage || "new") === "demo_booked")
+        .slice(0, 200)
+        .map(l => ({
+          id: l.id,
+          business_name: l.business_name,
+          phone: l.phone_e164,
+          city: l.city,
+          state: l.state,
+          zip: l.zip,
+          owner: l.owner,
+          territory: l.territory,
+          meeting_booked_at: l.meeting_booked_at,
+          meeting_link: l.meeting_link,
+        }));
+
+      const distinctTerritories = [...new Set(allLeads.map(l => l.territory).filter(Boolean))].sort();
+      const distinctOwners = [...new Set(allLeads.map(l => l.owner).filter(Boolean))].sort();
+      const distinctIndustries = [...new Set(allLeads.map(l => l.category).filter(Boolean))].sort();
+
+      return res.json({
+        ok: true,
+        stages,
+        demo_booked: demoBookedLeads,
+        total_leads: allLeads.length,
+        dropdowns: { territories: distinctTerritories, owners: distinctOwners, industries: distinctIndustries },
+      });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: "Failed to load pipeline" });
+    }
+  });
+
+  // ==================== AI ENDPOINTS ====================
+
+  app.get("/api/ai/next_best_action", async (req, res) => {
+    try {
+      const leadId = parseInt(req.query.lead_id as string, 10);
+      if (!leadId) return res.status(400).json({ ok: false, error: "lead_id required" });
+
+      const lead = await storage.getCrmLead(leadId);
+      if (!lead) return res.status(404).json({ ok: false, error: "Lead not found" });
+
+      const recommendation = nextBestAction(lead);
+      return res.json({ ok: true, lead_id: leadId, recommendation });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: "Failed to compute recommendation" });
+    }
+  });
+
+  app.post("/api/ai/search", async (req, res) => {
+    try {
+      const query = req.body.query || "";
+      const filters = req.body.filters || {};
+      const limit = parseInt(req.body.limit || "50", 10);
+
+      const results = await searchRankedLeads(query, filters, limit);
+      return res.json({ ok: true, count: results.length, results });
+    } catch (err: any) {
+      console.error("AI search error:", err);
+      return res.status(500).json({ ok: false, error: "Search failed" });
+    }
+  });
+
+  app.get("/api/ai/segment_stats", async (req, res) => {
+    try {
+      const filters: Record<string, string> = {};
+      for (const k of ["industry", "city", "zip", "territory", "county", "owner"]) {
+        if (req.query[k]) filters[k] = req.query[k] as string;
+      }
+      const stats = await segmentStats(filters);
+      return res.json({ ok: true, ...stats });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: "Failed to compute stats" });
+    }
+  });
+
+  // ==================== TERRITORY LABELING ====================
+
+  app.post("/api/label_lead", async (req, res) => {
+    try {
+      const { city, zip, state } = req.body;
+      const labels = labelLead(city || "", zip || "", state || "");
+      return res.json({ ok: true, labels });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: "Labeling failed" });
     }
   });
 
@@ -1493,6 +1803,8 @@ export async function registerRoutes(
         }
       }
 
+      const labels = labelLead(parsedCity, parsedZip, parsedState);
+
       const crmData: InsertCrmLead = {
         list_id: listRow.id,
         business_name: contactName,
@@ -1502,13 +1814,20 @@ export async function registerRoutes(
         website: "",
         address: (address || "").trim(),
         city: parsedCity,
-        state: parsedState,
+        state: parsedState || labels.state,
         zip: parsedZip,
+        county: (county || "").trim() || labels.county,
         category: (industry || "").trim(),
         tags: "[]",
         fingerprint: fp,
         enrichment_status: "none",
         lead_status: "queued",
+        pipeline_stage: "new",
+        territory: (territory || "").trim() || labels.territory,
+        city_group: labels.city_group,
+        zip_group: labels.zip_group,
+        label_source: labels.label_source,
+        label_confidence: labels.label_confidence,
         owner: (owner || "").trim() || null,
         notes: (notes || "").trim() || null,
       };

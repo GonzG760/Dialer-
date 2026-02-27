@@ -1,0 +1,394 @@
+Absolutely — you’re describing the missing “CRM layer”:
+	1.	Account timeline / call log (history per lead: calls + dispositions + notes + recordings/transcripts)
+	2.	Pipeline + outcomes (demo booked, follow-up scheduled, DNC, etc.)
+	3.	Analytics that are explorable (click into segments, filter, drill-down)
+
+Below is the code to add this cleanly without turning it into Salesforce.
+
+⸻
+
+What you’ll get (simple but robust)
+
+Lead (Account) View shows:
+	•	Business info + contact
+	•	Call timeline (every call with status, ended reason, duration, recording, summary)
+	•	Disposition history (interested, demo booked, follow-up date, notes, DNC)
+	•	One-click actions: Call, Mark DNC, Set Disposition
+
+Call Log page shows:
+	•	All calls across team, filterable
+
+Pipeline shows:
+	•	Counts by stage (New → Contacted → Interested → Demo Booked → Closed/Won)
+	•	Drill down to the leads in each stage
+
+⸻
+
+1) DB: add “pipeline_stage” and “meeting” fields (simple CRM)
+
+Update db.py — add columns to leads table + a migration function
+
+Add this migration helper once (if you don’t already have migrations):
+
+def _add_column_if_missing(cur, table, col, coltype):
+    cur.execute(f"PRAGMA table_info({table})")
+    cols = [r[1] for r in cur.fetchall()]
+    if col not in cols:
+        cur.execute(f"ALTER TABLE {table} ADD COLUMN {col} {coltype}")
+
+def migrate_db():
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+
+    # Leads pipeline fields
+    _add_column_if_missing(cur, "leads", "pipeline_stage", "TEXT")
+    _add_column_if_missing(cur, "leads", "last_called_at", "TEXT")
+    _add_column_if_missing(cur, "leads", "next_follow_up_at", "TEXT")
+    _add_column_if_missing(cur, "leads", "meeting_booked_at", "TEXT")
+    _add_column_if_missing(cur, "leads", "meeting_link", "TEXT")
+    _add_column_if_missing(cur, "leads", "meeting_notes", "TEXT")
+
+    con.commit()
+    con.close()
+
+Then call migrate_db() inside startup:
+
+@app.on_event("startup")
+def startup():
+    init_db()
+    migrate_db()
+
+
+⸻
+
+2) DB helpers: timeline queries (calls + dispositions per lead)
+
+Add these to db.py:
+
+def list_calls_for_lead(lead_id: int, limit: int = 200) -> List[Dict]:
+    con = _row_factory(sqlite3.connect(DB_PATH))
+    cur = con.cursor()
+    cur.execute("""
+        SELECT * FROM calls
+        WHERE lead_id=?
+        ORDER BY created_at DESC
+        LIMIT ?
+    """, (lead_id, limit))
+    rows = [dict(r) for r in cur.fetchall()]
+    con.close()
+    return rows
+
+def list_dispositions_for_lead(lead_id: int, limit: int = 200) -> List[Dict]:
+    con = _row_factory(sqlite3.connect(DB_PATH))
+    cur = con.cursor()
+    cur.execute("""
+        SELECT * FROM dispositions
+        WHERE lead_id=?
+        ORDER BY created_at DESC
+        LIMIT ?
+    """, (lead_id, limit))
+    rows = [dict(r) for r in cur.fetchall()]
+    con.close()
+    return rows
+
+
+⸻
+
+3) Backend: Create “CRM endpoints” for lead timeline + pipeline updates
+
+Add these to main.py:
+
+from fastapi import Query
+from fastapi.responses import JSONResponse
+from db import (
+  get_lead, update_lead,
+  list_calls_for_lead, list_dispositions_for_lead,
+  insert_disposition
+)
+
+PIPELINE_STAGES = [
+    "new",
+    "contacted",
+    "interested",
+    "demo_booked",
+    "follow_up",
+    "not_interested",
+    "dnc",
+    "closed_won",
+    "closed_lost",
+]
+
+@app.get("/leads/{lead_id}/timeline")
+def lead_timeline(lead_id: int):
+    lead = get_lead(lead_id)
+    if not lead:
+        return JSONResponse({"ok": False, "error": "Lead not found"}, status_code=404)
+
+    calls = list_calls_for_lead(lead_id)
+    dispositions = list_dispositions_for_lead(lead_id)
+
+    return {
+        "ok": True,
+        "lead": lead,
+        "calls": calls,
+        "dispositions": dispositions
+    }
+
+@app.post("/leads/{lead_id}/stage")
+def update_stage(lead_id: int, payload: dict):
+    stage = (payload.get("pipeline_stage") or "").strip()
+    if stage not in PIPELINE_STAGES:
+        return JSONResponse({"ok": False, "error": f"Invalid stage. Must be one of: {PIPELINE_STAGES}"}, status_code=400)
+
+    patch = {"pipeline_stage": stage}
+
+    # Optional: when setting follow-up
+    if payload.get("next_follow_up_at"):
+        patch["next_follow_up_at"] = payload["next_follow_up_at"]
+
+    # Optional: meeting booked data
+    if stage == "demo_booked":
+        if payload.get("meeting_booked_at"):
+            patch["meeting_booked_at"] = payload["meeting_booked_at"]
+        if payload.get("meeting_link"):
+            patch["meeting_link"] = payload["meeting_link"]
+        if payload.get("meeting_notes"):
+            patch["meeting_notes"] = payload["meeting_notes"]
+
+    # DNC safety
+    if stage == "dnc":
+        patch["dnc"] = 1
+        patch["status"] = "dnc"
+
+    update_lead(lead_id, patch)
+    return {"ok": True, "lead": get_lead(lead_id)}
+
+@app.post("/leads/{lead_id}/note")
+def add_note(lead_id: int, payload: dict):
+    lead = get_lead(lead_id)
+    if not lead:
+        return JSONResponse({"ok": False, "error": "Lead not found"}, status_code=404)
+
+    note = (payload.get("note") or "").strip()
+    if not note:
+        return JSONResponse({"ok": False, "error": "Note required"}, status_code=400)
+
+    # store as a disposition entry (keeps history)
+    insert_disposition({
+        "lead_id": lead_id,
+        "call_id": payload.get("call_id",""),
+        "disposition": "note",
+        "notes": note,
+        "follow_up_at": payload.get("follow_up_at",""),
+        "dnc": int(payload.get("dnc",0) or 0)
+    })
+
+    # update lead follow-up optionally
+    if payload.get("follow_up_at"):
+        update_lead(lead_id, {"next_follow_up_at": payload["follow_up_at"]})
+
+    return {"ok": True}
+
+
+⸻
+
+4) Update your webhook to also update lead “last_called_at”
+
+When calls end, you want the lead to reflect the activity.
+
+In vapi_webhook, after you update the call row, do:
+
+from db import get_call_row, update_lead
+
+# after update_call_row(call_id, patch)
+row = get_call_row(call_id)
+if row and row.get("lead_id"):
+    update_lead(int(row["lead_id"]), {"last_called_at": patch.get("ended_at") or patch.get("started_at") or ""})
+
+
+⸻
+
+5) Call Log endpoints (team call history + filter)
+
+Add to main.py:
+
+import sqlite3
+
+@app.get("/calls")
+def calls_log(
+    list_name: str = Query(""),
+    territory: str = Query(""),
+    owner: str = Query(""),
+    industry: str = Query(""),
+    city: str = Query(""),
+    zipc: str = Query(""),
+    status: str = Query(""),
+    start: str = Query(""),  # YYYY-MM-DD
+    end: str = Query(""),    # YYYY-MM-DD
+    limit: int = Query(200),
+):
+    con = sqlite3.connect("leads.db")
+    con.row_factory = sqlite3.Row
+    cur = con.cursor()
+
+    where, params = [], []
+    def add_eq(field, value):
+        if value:
+            where.append(f"COALESCE({field},'') = ?")
+            params.append(value)
+
+    add_eq("list_name", list_name)
+    add_eq("territory", territory)
+    add_eq("owner", owner)
+    add_eq("industry", industry)
+    add_eq("city", city)
+    add_eq("zip", zipc)
+    add_eq("status", status)
+
+    if start:
+        where.append("date(created_at) >= date(?)")
+        params.append(start)
+    if end:
+        where.append("date(created_at) <= date(?)")
+        params.append(end)
+
+    where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+
+    cur.execute(f"""
+        SELECT * FROM calls
+        {where_sql}
+        ORDER BY created_at DESC
+        LIMIT ?
+    """, params + [limit])
+
+    rows = [dict(r) for r in cur.fetchall()]
+    con.close()
+
+    return {"ok": True, "calls": rows}
+
+Now you can build a “Call Log” page that lists calls and lets you click into a lead timeline.
+
+⸻
+
+6) Pipeline analytics (simple, manager-ready, drillable)
+
+Add to main.py:
+
+@app.get("/pipeline")
+def pipeline(
+    list_name: str = Query(""),
+    territory: str = Query(""),
+    owner: str = Query(""),
+    industry: str = Query(""),
+    city: str = Query(""),
+    zipc: str = Query(""),
+):
+    con = sqlite3.connect("leads.db")
+    con.row_factory = sqlite3.Row
+    cur = con.cursor()
+
+    where, params = [], []
+    def add_eq(field, value):
+        if value:
+            where.append(f"COALESCE({field},'') = ?")
+            params.append(value)
+
+    add_eq("list_name", list_name)
+    add_eq("territory", territory)
+    add_eq("owner", owner)
+    add_eq("industry", industry)
+    add_eq("city", city)
+    add_eq("zip", zipc)
+
+    where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+
+    cur.execute(f"""
+        SELECT COALESCE(pipeline_stage,'new') as stage, COUNT(*) as count
+        FROM leads
+        {where_sql}
+        GROUP BY stage
+        ORDER BY count DESC
+    """, params)
+    stages = [dict(r) for r in cur.fetchall()]
+
+    # “Demo booked” drilldown list
+    cur.execute(f"""
+        SELECT id, business_name, phone, city, state, zip, owner, list_name, territory, meeting_booked_at, meeting_link
+        FROM leads
+        {where_sql} {"AND" if where_sql else "WHERE"} COALESCE(pipeline_stage,'new') = 'demo_booked'
+        ORDER BY meeting_booked_at DESC
+        LIMIT 200
+    """, params)
+    demos = [dict(r) for r in cur.fetchall()]
+
+    con.close()
+    return {"ok": True, "stages": stages, "demo_booked": demos}
+
+That gives you:
+	•	“pipeline breakdown”
+	•	“demo booked list”
+	•	filterable by list/territory/owner/etc.
+
+⸻
+
+7) Minimal “CRM UI” without overbuilding (recommended)
+
+You don’t need 100 fields. You need one clean Lead Drawer:
+
+Lead Drawer sections:
+	•	Header: Business name, phone, industry, location, stage pill
+	•	Actions: Call, Mark DNC, Set stage dropdown, Add note, Follow-up date
+	•	Tabs:
+	•	Timeline (calls)
+	•	Notes/Dispositions
+	•	Recording/Transcript (if present)
+
+Front-end wiring:
+	•	On lead click → GET /leads/{id}/timeline
+	•	Stage change → POST /leads/{id}/stage
+	•	Add note → POST /leads/{id}/note
+	•	Call log page uses GET /calls
+	•	Pipeline page uses GET /pipeline
+
+If you want, I can generate the full Tailwind dark UI HTML for:
+	•	Leads page (table)
+	•	Lead drawer modal
+	•	Call log page
+	•	Pipeline page
+
+…but you said “just provide code necessary,” so the backend above is the key infrastructure.
+
+⸻
+
+What to name stages (simple and usable)
+
+Use these (don’t overthink it):
+	•	new
+	•	contacted
+	•	interested
+	•	follow_up
+	•	demo_booked
+	•	not_interested
+	•	dnc
+	•	closed_won
+	•	closed_lost
+
+And make “demo_booked” be the thing you care about early.
+
+⸻
+
+Next step (to make it feel enterprise)
+
+Tell me which UI stack you’re currently using:
+	•	plain HTML + Tailwind inside FastAPI templates
+	•	React/Next frontend
+	•	something else
+
+If it’s FastAPI HTML, I’ll generate the entire dark enterprise UI with:
+	•	Call log page
+	•	Pipeline page
+	•	Lead drawer modal
+	•	Drilldowns (click stage → filtered leads)
+	•	Clean toasts and skeleton loading
+
+No fluff, just a polished tool your “enterprise friends” will actually respect.

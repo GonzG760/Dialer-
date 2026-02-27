@@ -1,0 +1,148 @@
+import sqlite3
+from typing import Dict, Any, List
+
+DB_PATH = "leads.db"
+
+PIPELINE_ORDER = ["new","contacted","interested","follow_up","demo_booked","closed_won","closed_lost","not_interested","dnc"]
+
+def _q(sql: str, params=()):
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    cur = con.cursor()
+    cur.execute(sql, params)
+    rows = cur.fetchall()
+    con.close()
+    return [dict(r) for r in rows]
+
+def segment_stats(filters: Dict[str, str]) -> Dict[str, Any]:
+    # Calculate conversion rates per segment from your data
+    where = []
+    params = []
+
+    for k in ["industry","city","zip","territory","list_name","county","owner"]:
+        v = (filters.get(k) or "").strip()
+        if v:
+            where.append(f"COALESCE({k},'') = ?")
+            params.append(v)
+
+    where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+
+    # calls connected rate
+    calls = _q(f"""
+        SELECT
+          COUNT(*) as total_calls,
+          SUM(CASE WHEN started_at IS NOT NULL OR COALESCE(duration_seconds,0) > 0 THEN 1 ELSE 0 END) as connected,
+          SUM(CASE WHEN COALESCE(duration_seconds,0) >= 30 THEN 1 ELSE 0 END) as qualified
+        FROM calls
+        {where_sql}
+    """, tuple(params))
+    calls = calls[0] if calls else {"total_calls":0,"connected":0,"qualified":0}
+
+    # demo booked rate (based on leads stage)
+    demos = _q(f"""
+        SELECT
+          COUNT(*) as total_leads,
+          SUM(CASE WHEN COALESCE(pipeline_stage,'new')='demo_booked' THEN 1 ELSE 0 END) as demo_booked,
+          SUM(CASE WHEN COALESCE(pipeline_stage,'new')='closed_won' THEN 1 ELSE 0 END) as won
+        FROM leads
+        {where_sql}
+    """, tuple(params))
+    demos = demos[0] if demos else {"total_leads":0,"demo_booked":0,"won":0}
+
+    def rate(n, d):
+        return (n / d) if d else 0.0
+
+    return {
+        "calls": calls,
+        "leads": demos,
+        "rates": {
+            "connect_rate": rate(calls["connected"], calls["total_calls"]),
+            "qualified_rate": rate(calls["qualified"], calls["total_calls"]),
+            "demo_rate": rate(demos["demo_booked"], demos["total_leads"]),
+            "win_rate": rate(demos["won"], demos["total_leads"]),
+        }
+    }
+
+def next_best_action(lead: Dict[str, Any]) -> Dict[str, Any]:
+    stage = (lead.get("pipeline_stage") or "new").strip()
+    dnc = int(lead.get("dnc") or 0)
+    phone = (lead.get("phone_e164") or lead.get("phone") or "").strip()
+
+    if dnc == 1:
+        return {"action":"do_not_call", "reason":"Lead is marked DNC", "confidence":1.0}
+
+    if not phone:
+        return {"action":"enrich_contact", "reason":"No phone number available", "confidence":0.9}
+
+    # Light heuristic suggestions
+    if stage in ["new"]:
+        return {"action":"call_now", "reason":"New lead with phone; first touch recommended", "confidence":0.75}
+
+    if stage in ["contacted","follow_up"]:
+        return {"action":"schedule_follow_up", "reason":"Already contacted; set follow-up + call window", "confidence":0.7}
+
+    if stage == "interested":
+        return {"action":"book_demo", "reason":"Marked interested; propose demo times and lock next step", "confidence":0.85}
+
+    if stage == "demo_booked":
+        return {"action":"prep_demo", "reason":"Demo booked; send confirmation and agenda", "confidence":0.9}
+
+    if stage in ["not_interested","closed_lost"]:
+        return {"action":"cool_off", "reason":"Not interested/lost; avoid over-contacting", "confidence":0.8}
+
+    return {"action":"review", "reason":"No clear recommendation; review activity", "confidence":0.5}
+
+def search_ranked_leads(query: str, filters: Dict[str, str], limit: int = 50) -> List[Dict[str, Any]]:
+    # Simple search + ranking by segment stats (no embeddings yet)
+    where = []
+    params = []
+
+    # keyword search across key fields
+    q = (query or "").strip()
+    if q:
+        like = f"%{q}%"
+        where.append("(business_name LIKE ? OR industry LIKE ? OR city LIKE ? OR county LIKE ? OR zip LIKE ?)")
+        params += [like, like, like, like, like]
+
+    for k in ["industry","city","zip","territory","list_name","county","owner"]:
+        v = (filters.get(k) or "").strip()
+        if v:
+            where.append(f"COALESCE({k},'') = ?")
+            params.append(v)
+
+    where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+
+    rows = _q(f"""
+        SELECT *
+        FROM leads
+        {where_sql}
+        ORDER BY created_at DESC
+        LIMIT ?
+    """, tuple(params + [limit]))
+
+    # Score: prioritize leads in good segments + not DNC + not already demo booked
+    # Segment stats used as a boost
+    seg = segment_stats({k: filters.get(k,"") for k in filters})
+    demo_rate = seg["rates"]["demo_rate"]
+
+    ranked = []
+    for r in rows:
+        score = 0.0
+        if int(r.get("dnc") or 0) == 1:
+            score -= 10
+        if (r.get("phone_e164") or r.get("phone")):
+            score += 2
+        stage = (r.get("pipeline_stage") or "new")
+        if stage == "demo_booked":
+            score -= 1
+        if stage == "new":
+            score += 1
+        # boost by segment demo rate
+        score += demo_rate * 5.0
+
+        r["_score"] = round(score, 3)
+        r["_why"] = f"Segment demo-rate boost={round(demo_rate,3)}; phone={'yes' if (r.get('phone_e164') or r.get('phone')) else 'no'}; stage={stage}"
+        ranked.append(r)
+
+    ranked.sort(key=lambda x: x["_score"], reverse=True)
+    return ranked

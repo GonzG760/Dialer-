@@ -1,11 +1,12 @@
 import { useQuery } from "@tanstack/react-query";
-import { useLocation } from "wouter";
+import { Link, useLocation } from "wouter";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   ChevronLeft, BarChart3, Users, Phone, Calendar,
-  Ban, TrendingUp, UserCheck, PhoneCall,
+  Ban, TrendingUp, UserCheck, PhoneCall, GitBranch,
+  List,
 } from "lucide-react";
 import type { AnalyticsData } from "@shared/schema";
 
@@ -42,6 +43,27 @@ export default function AnalyticsPage() {
             <h1 className="text-xl font-bold" data-testid="text-analytics-title">Analytics</h1>
             <p className="text-xs text-muted-foreground">Pipeline performance overview</p>
           </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-3 mb-4">
+          <Link href="/pipeline">
+            <Card className="rounded-xl cursor-pointer hover:border-primary/50 transition-colors" data-testid="link-pipeline">
+              <CardContent className="p-4 text-center">
+                <GitBranch className="w-5 h-5 mx-auto mb-1 text-purple-500" />
+                <p className="text-sm font-semibold">Pipeline View</p>
+                <p className="text-[10px] text-muted-foreground">Stages + drilldown</p>
+              </CardContent>
+            </Card>
+          </Link>
+          <Link href="/call-log">
+            <Card className="rounded-xl cursor-pointer hover:border-primary/50 transition-colors" data-testid="link-call-log">
+              <CardContent className="p-4 text-center">
+                <List className="w-5 h-5 mx-auto mb-1 text-cyan-500" />
+                <p className="text-sm font-semibold">Call Log</p>
+                <p className="text-[10px] text-muted-foreground">Team call history</p>
+              </CardContent>
+            </Card>
+          </Link>
         </div>
 
         <div className="grid grid-cols-2 gap-3 mb-5">

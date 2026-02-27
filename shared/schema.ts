@@ -199,6 +199,12 @@ export const LEAD_STATUSES = [
 ] as const;
 export type LeadStatus = typeof LEAD_STATUSES[number];
 
+export const PIPELINE_STAGES = [
+  "new", "contacted", "interested", "demo_booked", "follow_up",
+  "not_interested", "dnc", "closed_won", "closed_lost"
+] as const;
+export type PipelineStage = typeof PIPELINE_STAGES[number];
+
 export const crmLeads = pgTable("crm_leads", {
   id: serial("id").primaryKey(),
   list_id: integer("list_id").notNull(),
@@ -212,6 +218,7 @@ export const crmLeads = pgTable("crm_leads", {
   city: text("city"),
   state: text("state"),
   zip: text("zip"),
+  county: text("county"),
   category: text("category"),
   tags: text("tags").default("[]"),
   raw_source_url: text("raw_source_url"),
@@ -219,10 +226,19 @@ export const crmLeads = pgTable("crm_leads", {
   fingerprint: text("fingerprint"),
   enrichment_status: text("enrichment_status").default("none"),
   lead_status: text("lead_status").default("new"),
+  pipeline_stage: text("pipeline_stage").default("new"),
+  territory: text("territory"),
+  city_group: text("city_group"),
+  zip_group: text("zip_group"),
+  label_source: text("label_source"),
+  label_confidence: real("label_confidence"),
   owner: text("owner"),
   last_call_at: timestamp("last_call_at"),
   call_attempts: integer("call_attempts").default(0),
   next_followup_at: timestamp("next_followup_at"),
+  meeting_booked_at: timestamp("meeting_booked_at"),
+  meeting_link: text("meeting_link"),
+  meeting_notes: text("meeting_notes"),
   notes: text("notes"),
   created_at: timestamp("created_at").defaultNow(),
   updated_at: timestamp("updated_at").defaultNow(),

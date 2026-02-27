@@ -9,6 +9,8 @@ import ListsPage from "@/pages/lists";
 import CrmLeadsPage from "@/pages/crm-leads";
 import BatchPage from "@/pages/batch";
 import AnalyticsPage from "@/pages/analytics";
+import PipelinePage from "@/pages/pipeline";
+import CallLogPage from "@/pages/call-log";
 import CampaignsPage from "@/pages/campaigns";
 import CampaignDetailPage from "@/pages/campaign-detail";
 import DialerPage from "@/pages/dialer";
@@ -24,6 +26,8 @@ function Router() {
       <Route path="/lists/:id/batch" component={BatchPage} />
       <Route path="/dialer" component={DialerPage} />
       <Route path="/analytics" component={AnalyticsPage} />
+      <Route path="/pipeline" component={PipelinePage} />
+      <Route path="/call-log" component={CallLogPage} />
       <Route component={NotFound} />
     </Switch>
   );

@@ -1,0 +1,59 @@
+import os
+import json
+import httpx
+from typing import Dict, Any, List
+
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
+
+async def ai_classify_territory(payload: Dict[str, Any], choices: List[str]) -> Dict[str, Any]:
+    """
+    payload includes: city, zip, state, industry, address, existing rules output
+    choices: allowed territory names + city group labels you want the model to select from
+    """
+    if not OPENAI_API_KEY:
+        return {"ok": False, "error": "Missing OPENAI_API_KEY"}
+
+    system = "You are a precise territory classifier. Only choose from the provided choices. Return strict JSON."
+    user = {
+        "task": "Classify this lead into a territory and city_group using the provided choices. If unsure, choose 'unknown'.",
+        "lead": payload,
+        "choices": choices
+    }
+
+    resp_format = {"type": "json_schema", "json_schema": {
+        "name": "territory_classification",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "territory": {"type": "string"},
+                "city_group": {"type": "string"},
+                "confidence": {"type": "number"},
+                "reason": {"type": "string"}
+            },
+            "required": ["territory","city_group","confidence","reason"],
+            "additionalProperties": False
+        }
+    }}
+
+    req = {
+        "model": OPENAI_MODEL,
+        "input": [
+            {"role":"system","content":[{"type":"text","text":system}]},
+            {"role":"user","content":[{"type":"text","text":json.dumps(user)}]}
+        ],
+        "response_format": resp_format
+    }
+
+    async with httpx.AsyncClient(timeout=40) as client:
+        r = await client.post(
+            "https://api.openai.com/v1/responses",
+            headers={"Authorization": f"Bearer {OPENAI_API_KEY}", "Content-Type":"application/json"},
+            json=req
+        )
+        data = r.json()
+        if r.status_code >= 400:
+            return {"ok": False, "error": data}
+
+        out_text = data["output"][0]["content"][0]["text"]
+        return {"ok": True, "result": json.loads(out_text)}

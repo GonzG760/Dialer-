@@ -11,21 +11,26 @@ A full-stack lead enrichment tool with CRM and VAPI dialer integration. Features
 
 ## Key Files
 
-- `shared/schema.ts` - DB schema (leads, directory_leads, scrape_lists, crm_leads, call_batches, call_attempts, dnc_list) + shared types + AnalyticsData interface
+- `shared/schema.ts` - DB schema (leads, directory_leads, scrape_lists, crm_leads, call_batches, call_attempts, dnc_list, campaigns) + shared types + PIPELINE_STAGES + AnalyticsData
 - `server/db.ts` - PostgreSQL connection via pg + drizzle
 - `server/scraper.ts` - Single/bulk website enrichment (cheerio, libphonenumber-js)
 - `server/scraper-directory.ts` - Directory page scraping with pagination
-- `server/routes.ts` - All API endpoints (enrichment + CRM + VAPI + batches + ingest + queue + analytics + call logs)
+- `server/routes.ts` - All API endpoints (enrichment + CRM + VAPI + batches + ingest + queue + analytics + call logs + pipeline + timeline + AI + territory labeling)
 - `server/storage.ts` - Database CRUD with SHA256 fingerprint dedup, enrichment auto-computation, queue, analytics
 - `server/vapi.ts` - VAPI client wrapper, batch runner, webhook handler, demo mode
-- `client/src/App.tsx` - Routes: /, /campaigns, /campaigns/:id, /lists, /lists/:id/leads, /lists/:id/batch, /analytics
+- `server/labeler.ts` - Territory + county auto-labeling from rules JSON + zip crosswalk
+- `server/ai-engine.ts` - AI engine: next best action (heuristic), ranked lead search, segment stats
+- `data/territory_rules.json` - San Diego territory rules (North County Coastal/Inland, Central SD, South Bay, East County, city/zip groups)
+- `client/src/App.tsx` - Routes: /, /campaigns, /campaigns/:id, /lists, /lists/:id/leads, /lists/:id/batch, /analytics, /pipeline, /call-log, /dialer
 - `client/src/pages/home.tsx` - Original enricher (single/bulk/directory tabs)
 - `client/src/pages/campaigns.tsx` - Campaign dashboard (KPIs, new campaign form, campaign list, gamification bar)
 - `client/src/pages/campaign-detail.tsx` - Campaign detail (review leads, calling with live transcript, results — tabbed)
 - `client/src/pages/lists.tsx` - CRM Lists page (create, scrape, manage)
-- `client/src/pages/crm-leads.tsx` - Leads within a list (search, filter, call, DNC, notes, status update, owner, follow-up)
+- `client/src/pages/crm-leads.tsx` - Leads within a list (search, filter, call, DNC, pipeline stage, timeline, notes, owner, follow-up) with lead drawer (Info/Timeline/Notes tabs + NBA card)
 - `client/src/pages/batch.tsx` - Dial batch setup + live progress + pause/resume/stop
-- `client/src/pages/analytics.tsx` - Pipeline analytics dashboard (connect rate, meeting rate, breakdown)
+- `client/src/pages/analytics.tsx` - Analytics dashboard + links to Pipeline and Call Log
+- `client/src/pages/pipeline.tsx` - Pipeline view (stage bar chart, filters by territory/owner/industry, demo-booked drilldown)
+- `client/src/pages/call-log.tsx` - Team call history (filterable by owner, status, date range)
 - `client/src/lib/gamification.ts` - Client-side XP, levels, streaks, badges (localStorage)
 - `client/src/components/confetti.tsx` - Confetti animation overlay for level-ups and badges
 
@@ -37,7 +42,7 @@ A full-stack lead enrichment tool with CRM and VAPI dialer integration. Features
 
 ### CRM tables
 - `scrape_lists` - Named lists (id, name, source, source_url, pages_planned, pages_scraped, scrape_limit, status, timestamps)
-- `crm_leads` - CRM leads with E.164 phones, fingerprint dedup, enrichment tracking (id, list_id, business_name, phone_e164, phone_raw, phone_secondary, listing_url, website, address, city, state, zip, category, tags, raw_source_url, raw_source_payload, fingerprint, enrichment_status, lead_status, owner, last_call_at, call_attempts, next_followup_at, notes, timestamps). Unique on (phone_e164, list_id)
+- `crm_leads` - CRM leads with E.164 phones, fingerprint dedup, enrichment tracking, pipeline stages, territory labeling, meeting fields (id, list_id, business_name, phone_e164, phone_raw, phone_secondary, listing_url, website, address, city, state, zip, county, category, tags, raw_source_url, raw_source_payload, fingerprint, enrichment_status, lead_status, pipeline_stage, territory, city_group, zip_group, label_source, label_confidence, owner, last_call_at, call_attempts, next_followup_at, meeting_booked_at, meeting_link, meeting_notes, notes, timestamps). Unique on (phone_e164, list_id)
 - `call_batches` - Dial batches (id, list_id, name, status, batch_size, concurrency, cooldown_hours, total_leads, attempted, connected, timestamps)
 - `call_attempts` - Individual call records (id, batch_id, lead_id, vapi_call_id, provider, status, disposition, started_at, ended_at, duration_sec, outcome_code, transcript, recording_url, notes, analysis_json, metadata)
 - `campaigns` - Campaign workflow (id, name, industry, location, lead_target, status [draft/ready/calling/complete], calls_today, conversations, appointments, list_id, batch_id, timestamps)
@@ -102,8 +107,25 @@ A full-stack lead enrichment tool with CRM and VAPI dialer integration. Features
 - `GET /api/vapi/call_status?call_id=&attempt_id=` - Poll individual call status, transcript, recording, disposition
 - `GET /api/call_analytics?list_name=&owner=&industry=&city=&zip=&start=&end=&cadence=` - Rich call analytics with filters (totals, by_status, by_ended_reason, time series, dropdown values for filters)
 
+### CRM Timeline + Pipeline
+- `GET /api/crm-leads/:id/timeline` - Lead timeline (lead + calls + next_best_action)
+- `POST /api/crm-leads/:id/stage` - Update pipeline stage (new/contacted/interested/demo_booked/follow_up/not_interested/dnc/closed_won/closed_lost). Auto-DNC on dnc stage. Meeting fields on demo_booked.
+- `POST /api/crm-leads/:id/note` - Add note (stored as call_attempt with disposition=note). Optional follow_up_at and dnc flag.
+- `GET /api/calls` - Team call log with filters (list_name, territory, owner, industry, city, zip, status, start, end, limit). Returns calls enriched with lead info.
+- `GET /api/pipeline` - Pipeline stage counts + demo-booked drilldown. Filterable by territory/owner/industry/city/zip.
+
+### AI Endpoints
+- `GET /api/ai/next_best_action?lead_id=` - Heuristic next best action recommendation (call_now, schedule_follow_up, book_demo, prep_demo, enrich_contact, cool_off, do_not_call)
+- `POST /api/ai/search` - Ranked lead search with segment stats boost. Accepts query, filters (industry/city/zip/territory/county/owner), limit.
+- `GET /api/ai/segment_stats` - Segment conversion stats (connect_rate, qualified_rate, demo_rate, win_rate)
+
+### Territory Labeling
+- `POST /api/label_lead` - Label a lead by city/zip/state. Returns territory, city_group, zip_group, county, state, confidence.
+- Auto-labeling wired into `/api/dial` and `/api/ingest` flows.
+- Rules defined in `data/territory_rules.json` (SD territories: North County Coastal/Inland, Central SD, South Bay, East County).
+
 ### Quick Dial
-- `POST /api/dial` - Unified endpoint: creates lead + places call in one request. Accepts phone, business_name, list_name, territory, owner, industry, city, county, state, zip, notes. DNC enforcement.
+- `POST /api/dial` - Unified endpoint: creates lead + places call in one request. Accepts phone, business_name, list_name, territory, owner, industry, city, county, state, zip, notes. DNC enforcement. Auto territory labeling.
 - `POST /api/disposition` - Set call disposition with DNC enforcement. Accepts lead_id, call_id, disposition, notes, follow_up_at, dnc flag.
 
 ### Campaigns
@@ -140,6 +162,12 @@ new → queued → dialing → calling → (connected | no_answer | left_voicema
 
 ### Callable Statuses
 new, queued, no_answer, voicemail, left_voicemail, busy, failed, callback, follow_up
+
+### Pipeline Stages (CRM)
+new → contacted → interested → demo_booked → follow_up → not_interested → dnc → closed_won → closed_lost
+- `pipeline_stage` is separate from `lead_status` (dial outcome)
+- Setting stage to "dnc" auto-sets lead_status to "do_not_call" and adds to DNC list
+- "demo_booked" stage supports meeting_booked_at, meeting_link, meeting_notes
 
 ## VAPI Integration
 

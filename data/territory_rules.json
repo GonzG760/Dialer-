@@ -1,0 +1,40 @@
+{
+  "city_groups": {
+    "north_county": ["carlsbad", "encinitas", "vista", "oceanside", "san marcos", "escondido", "solana beach", "del mar", "poway", "rancho santa fe", "fallbrook", "bonsall"],
+    "central_sd": ["san diego", "la jolla", "mission valley", "hillcrest", "north park", "pacific beach", "ocean beach", "point loma", "clairemont", "kearny mesa"],
+    "south_bay": ["chula vista", "national city", "imperial beach", "san ysidro", "otay mesa", "bonita"],
+    "east_county": ["el cajon", "la mesa", "santee", "lakeside", "alpine", "spring valley", "lemon grove", "ramona", "julian"]
+  },
+  "territories": [
+    {
+      "name": "North County Coastal",
+      "zip_prefixes": ["92007", "92008", "92009", "92010", "92011", "92014", "92024", "92054", "92056", "92057", "92058", "92075"],
+      "cities": ["encinitas", "carlsbad", "solana beach", "del mar", "oceanside", "leucadia", "cardiff"]
+    },
+    {
+      "name": "North County Inland",
+      "zip_prefixes": ["92025", "92026", "92027", "92028", "92029", "92036", "92065", "92069", "92078", "92082", "92083", "92084", "92085"],
+      "cities": ["escondido", "san marcos", "vista", "poway", "rancho bernardo", "fallbrook", "ramona", "valley center"]
+    },
+    {
+      "name": "Central San Diego",
+      "zip_prefixes": ["92101", "92102", "92103", "92104", "92105", "92106", "92107", "92108", "92109", "92110", "92111", "92112", "92113", "92114", "92115", "92116", "92117", "92120", "92121", "92122", "92123", "92124", "92126", "92127", "92128", "92129", "92130", "92131"],
+      "cities": ["san diego", "la jolla", "pacific beach", "ocean beach", "point loma", "hillcrest", "north park", "clairemont", "kearny mesa", "mission valley", "university city"]
+    },
+    {
+      "name": "South Bay",
+      "zip_prefixes": ["91901", "91902", "91910", "91911", "91913", "91914", "91915", "91932", "91941", "91942", "91945", "91950", "91977", "91978"],
+      "cities": ["chula vista", "national city", "imperial beach", "bonita", "san ysidro", "otay mesa", "spring valley", "lemon grove"]
+    },
+    {
+      "name": "East County",
+      "zip_prefixes": ["92019", "92020", "92021", "92040", "92041", "92042", "92071", "92077"],
+      "cities": ["el cajon", "la mesa", "santee", "lakeside", "alpine"]
+    }
+  ],
+  "zip_groups": [
+    { "name": "NorthCounty_920xx", "prefix": "920" },
+    { "name": "CentralSD_921xx", "prefix": "921" },
+    { "name": "SouthBay_919xx", "prefix": "919" }
+  ]
+}
