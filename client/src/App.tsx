@@ -9,11 +9,15 @@ import ListsPage from "@/pages/lists";
 import CrmLeadsPage from "@/pages/crm-leads";
 import BatchPage from "@/pages/batch";
 import AnalyticsPage from "@/pages/analytics";
+import CampaignsPage from "@/pages/campaigns";
+import CampaignDetailPage from "@/pages/campaign-detail";
 
 function Router() {
   return (
     <Switch>
       <Route path="/" component={Home} />
+      <Route path="/campaigns" component={CampaignsPage} />
+      <Route path="/campaigns/:id" component={CampaignDetailPage} />
       <Route path="/lists" component={ListsPage} />
       <Route path="/lists/:id/leads" component={CrmLeadsPage} />
       <Route path="/lists/:id/batch" component={BatchPage} />

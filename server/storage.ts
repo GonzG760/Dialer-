@@ -1,5 +1,5 @@
 import {
-  leads, directoryLeads, scrapeLists, crmLeads, callBatches, callAttempts, dncList,
+  leads, directoryLeads, scrapeLists, crmLeads, callBatches, callAttempts, dncList, campaigns,
   type Lead, type InsertLead,
   type DirectoryLead, type InsertDirectoryLead,
   type ScrapeList, type InsertScrapeList,
@@ -7,6 +7,7 @@ import {
   type CallBatch, type InsertCallBatch,
   type CallAttempt, type InsertCallAttempt,
   type DncEntry, type InsertDnc,
+  type Campaign, type InsertCampaign,
   type AnalyticsData,
 } from "@shared/schema";
 import { db } from "./db";
@@ -83,6 +84,12 @@ export interface IStorage {
   isDnc(phoneE164: string): Promise<boolean>;
   listDnc(): Promise<DncEntry[]>;
   removeDnc(phoneE164: string): Promise<void>;
+
+  createCampaign(data: InsertCampaign): Promise<Campaign>;
+  getCampaign(id: number): Promise<Campaign | undefined>;
+  listCampaigns(): Promise<Campaign[]>;
+  updateCampaign(id: number, data: Partial<Campaign>): Promise<Campaign>;
+  deleteCampaign(id: number): Promise<void>;
 }
 
 export class DatabaseStorage implements IStorage {
@@ -595,6 +602,32 @@ export class DatabaseStorage implements IStorage {
 
   async removeDnc(phoneE164: string): Promise<void> {
     await db.delete(dncList).where(eq(dncList.phone_e164, phoneE164));
+  }
+
+  async createCampaign(data: InsertCampaign): Promise<Campaign> {
+    const [campaign] = await db.insert(campaigns).values(data).returning();
+    return campaign;
+  }
+
+  async getCampaign(id: number): Promise<Campaign | undefined> {
+    const [campaign] = await db.select().from(campaigns).where(eq(campaigns.id, id)).limit(1);
+    return campaign;
+  }
+
+  async listCampaigns(): Promise<Campaign[]> {
+    return db.select().from(campaigns).orderBy(desc(campaigns.created_at));
+  }
+
+  async updateCampaign(id: number, data: Partial<Campaign>): Promise<Campaign> {
+    const [updated] = await db.update(campaigns)
+      .set({ ...data, updated_at: new Date() })
+      .where(eq(campaigns.id, id))
+      .returning();
+    return updated;
+  }
+
+  async deleteCampaign(id: number): Promise<void> {
+    await db.delete(campaigns).where(eq(campaigns.id, id));
   }
 }
 

@@ -18,12 +18,16 @@ A full-stack lead enrichment tool with CRM and VAPI dialer integration. Features
 - `server/routes.ts` - All API endpoints (enrichment + CRM + VAPI + batches + ingest + queue + analytics + call logs)
 - `server/storage.ts` - Database CRUD with SHA256 fingerprint dedup, enrichment auto-computation, queue, analytics
 - `server/vapi.ts` - VAPI client wrapper, batch runner, webhook handler, demo mode
-- `client/src/App.tsx` - Routes: /, /lists, /lists/:id/leads, /lists/:id/batch, /analytics
+- `client/src/App.tsx` - Routes: /, /campaigns, /campaigns/:id, /lists, /lists/:id/leads, /lists/:id/batch, /analytics
 - `client/src/pages/home.tsx` - Original enricher (single/bulk/directory tabs)
+- `client/src/pages/campaigns.tsx` - Campaign dashboard (KPIs, new campaign form, campaign list, gamification bar)
+- `client/src/pages/campaign-detail.tsx` - Campaign detail (review leads, calling with live transcript, results — tabbed)
 - `client/src/pages/lists.tsx` - CRM Lists page (create, scrape, manage)
 - `client/src/pages/crm-leads.tsx` - Leads within a list (search, filter, call, DNC, notes, status update, owner, follow-up)
 - `client/src/pages/batch.tsx` - Dial batch setup + live progress + pause/resume/stop
 - `client/src/pages/analytics.tsx` - Pipeline analytics dashboard (connect rate, meeting rate, breakdown)
+- `client/src/lib/gamification.ts` - Client-side XP, levels, streaks, badges (localStorage)
+- `client/src/components/confetti.tsx` - Confetti animation overlay for level-ups and badges
 
 ## Database Schema
 
@@ -36,6 +40,7 @@ A full-stack lead enrichment tool with CRM and VAPI dialer integration. Features
 - `crm_leads` - CRM leads with E.164 phones, fingerprint dedup, enrichment tracking (id, list_id, business_name, phone_e164, phone_raw, phone_secondary, listing_url, website, address, city, state, zip, category, tags, raw_source_url, raw_source_payload, fingerprint, enrichment_status, lead_status, owner, last_call_at, call_attempts, next_followup_at, notes, timestamps). Unique on (phone_e164, list_id)
 - `call_batches` - Dial batches (id, list_id, name, status, batch_size, concurrency, cooldown_hours, total_leads, attempted, connected, timestamps)
 - `call_attempts` - Individual call records (id, batch_id, lead_id, vapi_call_id, provider, status, disposition, started_at, ended_at, duration_sec, outcome_code, transcript, recording_url, notes, analysis_json, metadata)
+- `campaigns` - Campaign workflow (id, name, industry, location, lead_target, status [draft/ready/calling/complete], calls_today, conversations, appointments, list_id, batch_id, timestamps)
 - `dnc_list` - Do Not Call registry (id, phone_e164 unique, reason, source, timestamp)
 
 ## API Endpoints
@@ -92,6 +97,16 @@ A full-stack lead enrichment tool with CRM and VAPI dialer integration. Features
 - `POST /api/vapi/call` - Single call (lead_id)
 - `POST /api/vapi/webhook` - VAPI webhook receiver
 - `GET /api/vapi/config` - Check VAPI configuration
+
+### Campaigns
+- `GET /api/campaigns` - List all campaigns
+- `POST /api/campaigns` - Create campaign (name, industry, location, leadTarget)
+- `GET /api/campaigns/:id` - Get campaign + leads
+- `POST /api/campaigns/:id/build` - Build lead list (stub data, creates scrape_list + crm_leads)
+- `POST /api/campaigns/:id/leads/update` - Queue/remove leads
+- `POST /api/campaigns/:id/call/start` - Start simulated calling session
+- `POST /api/campaigns/:id/call/stop` - Stop calling
+- `GET /api/campaigns/:id/call/status` - Polling endpoint for live calling state + transcript
 
 ### DNC
 - `GET /api/dnc` - List DNC entries

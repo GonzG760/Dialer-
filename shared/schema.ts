@@ -325,6 +325,40 @@ export const insertDncSchema = createInsertSchema(dncList).omit({
 export type InsertDnc = z.infer<typeof insertDncSchema>;
 export type DncEntry = typeof dncList.$inferSelect;
 
+export const CAMPAIGN_STATUSES = ["draft", "ready", "calling", "complete"] as const;
+export type CampaignStatus = typeof CAMPAIGN_STATUSES[number];
+
+export const campaigns = pgTable("campaigns", {
+  id: serial("id").primaryKey(),
+  name: text("name").notNull(),
+  industry: text("industry").notNull(),
+  location: text("location").notNull(),
+  lead_target: integer("lead_target").default(50),
+  status: text("status").default("draft"),
+  calls_today: integer("calls_today").default(0),
+  conversations: integer("conversations").default(0),
+  appointments: integer("appointments").default(0),
+  list_id: integer("list_id"),
+  batch_id: integer("batch_id"),
+  created_at: timestamp("created_at").defaultNow(),
+  updated_at: timestamp("updated_at").defaultNow(),
+});
+
+export const insertCampaignSchema = createInsertSchema(campaigns).omit({
+  id: true,
+  created_at: true,
+  updated_at: true,
+  status: true,
+  calls_today: true,
+  conversations: true,
+  appointments: true,
+  list_id: true,
+  batch_id: true,
+});
+
+export type InsertCampaign = z.infer<typeof insertCampaignSchema>;
+export type Campaign = typeof campaigns.$inferSelect;
+
 export interface AnalyticsData {
   total_lists: number;
   total_leads: number;

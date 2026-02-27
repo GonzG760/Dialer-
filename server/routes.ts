@@ -902,6 +902,265 @@ export async function registerRoutes(
     });
   });
 
+  // ==================== CAMPAIGNS ====================
+
+  app.get("/api/campaigns", async (_req, res) => {
+    try {
+      const list = await storage.listCampaigns();
+      return res.json({ ok: true, campaigns: list });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: "Failed to load campaigns." });
+    }
+  });
+
+  app.post("/api/campaigns", async (req, res) => {
+    try {
+      const { name, industry, location, leadTarget } = req.body || {};
+      if (!name || !industry || !location || !leadTarget) {
+        return res.status(400).json({ ok: false, error: "Missing fields: name, industry, location, leadTarget" });
+      }
+      const campaign = await storage.createCampaign({
+        name,
+        industry,
+        location,
+        lead_target: Number(leadTarget),
+      });
+      return res.json({ ok: true, campaign });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: "Failed to create campaign." });
+    }
+  });
+
+  app.get("/api/campaigns/:id", async (req, res) => {
+    try {
+      const campaign = await storage.getCampaign(Number(req.params.id));
+      if (!campaign) return res.status(404).json({ ok: false, error: "Not found" });
+
+      let leads: any[] = [];
+      if (campaign.list_id) {
+        leads = await storage.listCrmLeads(campaign.list_id, undefined, undefined, 2000, 0);
+      }
+      return res.json({ ok: true, campaign, leads });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: "Failed to load campaign." });
+    }
+  });
+
+  app.post("/api/campaigns/:id/build", async (req, res) => {
+    try {
+      const campaign = await storage.getCampaign(Number(req.params.id));
+      if (!campaign) return res.status(404).json({ ok: false, error: "Not found" });
+
+      const total = Math.min(Math.max(Number(campaign.lead_target) || 25, 5), 500);
+      const sampleNames = [
+        "Power Pro", "Ritz", "BlueWave", "Summit", "Atlas", "PrimeLine", "WestCo", "Canyon", "Coastal", "Apex"
+      ];
+      const industries: Record<string, string> = {
+        Electricians: "Electric", Plumbers: "Plumbing", Roofers: "Roofing",
+        HVAC: "HVAC", "General Contractors": "GC"
+      };
+
+      const list = await storage.createList({
+        name: campaign.name,
+        source: "campaign",
+        source_url: `campaign:${campaign.id}`,
+        pages_planned: 1,
+      });
+
+      const label = industries[campaign.industry] || campaign.industry;
+      const crmData: InsertCrmLead[] = Array.from({ length: total }, (_, i) => {
+        const base = sampleNames[i % sampleNames.length];
+        const phone = `(${200 + (i % 50)}) 555-${String(1000 + (i % 9000)).slice(-4)}`;
+        const normalized = normalizePhone(phone);
+        return {
+          list_id: list.id,
+          business_name: `${base} ${label} #${i + 1}`,
+          phone_e164: normalized.e164,
+          phone_raw: phone,
+          listing_url: "",
+          website: `https://example.com/${encodeURIComponent(base.toLowerCase())}`,
+          address: `${campaign.location}`,
+          category: campaign.industry,
+          tags: "[]",
+          lead_status: "new" as const,
+          notes: null,
+        };
+      });
+
+      await storage.bulkUpsertCrmLeads(crmData);
+      await storage.updateList(list.id, { status: "ready", pages_scraped: 1 });
+      const updated = await storage.updateCampaign(campaign.id, { list_id: list.id, status: "ready" });
+
+      const leads = await storage.listCrmLeads(list.id, undefined, undefined, 2000, 0);
+      return res.json({ ok: true, campaign: updated, leads });
+    } catch (err: any) {
+      console.error("Campaign build error:", err);
+      return res.status(500).json({ ok: false, error: "Build failed." });
+    }
+  });
+
+  app.post("/api/campaigns/:id/leads/update", async (req, res) => {
+    try {
+      const { updates } = req.body || {};
+      if (!Array.isArray(updates)) return res.status(400).json({ ok: false, error: "updates must be array" });
+
+      const campaign = await storage.getCampaign(Number(req.params.id));
+      if (!campaign || !campaign.list_id) return res.status(404).json({ ok: false, error: "Not found" });
+
+      for (const u of updates) {
+        if (u.remove === true) {
+          await storage.updateCrmLead(u.id, { lead_status: "disqualified" });
+        } else if (u.status) {
+          await storage.updateCrmLead(u.id, { lead_status: u.status });
+        }
+      }
+
+      const leads = await storage.listCrmLeads(campaign.list_id, undefined, undefined, 2000, 0);
+      return res.json({ ok: true, campaign, leads });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: "Update failed." });
+    }
+  });
+
+  const campaignCallState: Record<number, {
+    running: boolean;
+    startedAt: number;
+    currentLead: any;
+    transcript: Array<{ t: number; who: string; text: string }>;
+    _lastLineAt: number;
+    _lastAdvanceAt: number;
+    batchId?: number;
+  }> = {};
+
+  app.post("/api/campaigns/:id/call/start", async (req, res) => {
+    try {
+      const campaign = await storage.getCampaign(Number(req.params.id));
+      if (!campaign || !campaign.list_id) return res.status(404).json({ ok: false, error: "Not found" });
+
+      const leads = await storage.listCrmLeads(campaign.list_id, undefined, undefined, 2000, 0);
+      const queue = leads.filter(l => l.lead_status === "queued" || l.lead_status === "new");
+      if (queue.length === 0) return res.status(400).json({ ok: false, error: "No leads to call" });
+
+      const batch = await storage.createBatch({
+        list_id: campaign.list_id,
+        name: `${campaign.name} - Auto`,
+        batch_size: queue.length,
+        concurrency: 1,
+        cooldown_hours: 72,
+      });
+
+      await storage.updateCampaign(campaign.id, { status: "calling", batch_id: batch.id });
+
+      campaignCallState[campaign.id] = {
+        running: true,
+        startedAt: Date.now(),
+        currentLead: queue[0],
+        transcript: [{ t: Date.now(), who: "system", text: "Dialer started." }],
+        _lastLineAt: 0,
+        _lastAdvanceAt: 0,
+        batchId: batch.id,
+      };
+
+      return res.json({ ok: true });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: "Failed to start calling." });
+    }
+  });
+
+  app.post("/api/campaigns/:id/call/stop", async (req, res) => {
+    try {
+      const campaignId = Number(req.params.id);
+      const callState = campaignCallState[campaignId];
+      if (callState) callState.running = false;
+
+      const campaign = await storage.getCampaign(campaignId);
+      if (campaign) await storage.updateCampaign(campaignId, { status: "ready" });
+
+      return res.json({ ok: true });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: "Failed to stop." });
+    }
+  });
+
+  app.get("/api/campaigns/:id/call/status", async (req, res) => {
+    try {
+      const campaignId = Number(req.params.id);
+      const callState = campaignCallState[campaignId];
+      if (!callState) return res.json({ ok: true, running: false });
+
+      if (callState.running) {
+        const campaign = await storage.getCampaign(campaignId);
+        if (campaign && campaign.list_id) {
+          const now = Date.now();
+          const elapsed = now - callState.startedAt;
+
+          if (elapsed - callState._lastLineAt > 2500) {
+            callState._lastLineAt = elapsed;
+            const lines = [
+              "Hi — is this the owner?",
+              "Totally understand. Quick question: are you taking on new jobs right now?",
+              "What area do you usually service?",
+              "If I sent a couple leads this week, would that help?",
+              "Sounds good — I'll follow up by text."
+            ];
+            callState.transcript.push({
+              t: now,
+              who: Math.random() > 0.5 ? "agent" : "lead",
+              text: lines[Math.floor(Math.random() * lines.length)]
+            });
+          }
+
+          if (elapsed - callState._lastAdvanceAt > 14000) {
+            callState._lastAdvanceAt = elapsed;
+
+            const outcomes: string[] = ["no_answer", "voicemail", "connected", "booked_meeting", "not_interested"];
+            const outcome = outcomes[Math.floor(Math.random() * outcomes.length)];
+
+            if (callState.currentLead) {
+              await storage.updateCrmLead(callState.currentLead.id, { lead_status: outcome });
+              const updatedCampaign = await storage.getCampaign(campaignId);
+              let newStats: any = {};
+              newStats.calls_today = (updatedCampaign?.calls_today || 0) + 1;
+              if (outcome === "connected") newStats.conversations = (updatedCampaign?.conversations || 0) + 1;
+              if (outcome === "booked_meeting") {
+                newStats.conversations = (updatedCampaign?.conversations || 0) + 1;
+                newStats.appointments = (updatedCampaign?.appointments || 0) + 1;
+              }
+              await storage.updateCampaign(campaignId, newStats);
+            }
+
+            const leads = await storage.listCrmLeads(campaign.list_id, undefined, undefined, 2000, 0);
+            const remaining = leads.filter(l => l.lead_status === "queued" || l.lead_status === "new");
+            callState.currentLead = remaining[0] || null;
+
+            callState.transcript.push({
+              t: now,
+              who: "system",
+              text: callState.currentLead
+                ? `Next up: ${callState.currentLead.business_name}`
+                : "Queue finished."
+            });
+
+            if (!callState.currentLead) {
+              callState.running = false;
+              await storage.updateCampaign(campaignId, { status: "complete" });
+            }
+          }
+        }
+      }
+
+      return res.json({
+        ok: true,
+        running: !!callState.running,
+        currentLead: callState.currentLead || null,
+        transcript: callState.transcript || [],
+        startedAt: callState.startedAt || null,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: "Status check failed." });
+    }
+  });
+
   // ==================== DNC ====================
 
   app.get("/api/dnc", async (_req, res) => {

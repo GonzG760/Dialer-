@@ -1,0 +1,1457 @@
+✅ Drop-in Replit code (Node + Express + clean “SaaS dashboard” UI + light gamification)
+- Works immediately with stub endpoints
+- You replace the stub logic with your real scraper + VAPI + Twilio + ElevenLabs calls
+
+Below is a complete minimal project you can paste into Replit as-is.
+
+⸻
+
+1) Create these files
+
+package.json
+
+{
+  "name": "campaign-caller-ui",
+  "version": "1.0.0",
+  "description": "Simple SaaS UI for list building + calling with fun gamification",
+  "main": "server.js",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2"
+  }
+}
+
+server.js
+
+import express from "express";
+import path from "path";
+import fs from "fs";
+import { fileURLToPath } from "url";
+
+const app = express();
+app.use(express.json());
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const DATA_DIR = path.join(__dirname, "data");
+const DB_FILE = path.join(DATA_DIR, "db.json");
+
+if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
+if (!fs.existsSync(DB_FILE)) {
+  fs.writeFileSync(
+    DB_FILE,
+    JSON.stringify(
+      {
+        campaigns: [],
+        calls: {} // campaignId -> { running, currentLead, startedAt, transcript[] }
+      },
+      null,
+      2
+    )
+  );
+}
+
+function readDB() {
+  return JSON.parse(fs.readFileSync(DB_FILE, "utf-8"));
+}
+function writeDB(db) {
+  fs.writeFileSync(DB_FILE, JSON.stringify(db, null, 2));
+}
+function uid(prefix = "id") {
+  return `${prefix}_${Math.random().toString(16).slice(2)}_${Date.now()}`;
+}
+
+// Serve frontend
+app.use(express.static(path.join(__dirname, "public")));
+
+// -----------------------
+// API: Campaigns
+// -----------------------
+app.get("/api/campaigns", (req, res) => {
+  const db = readDB();
+  res.json({ ok: true, campaigns: db.campaigns });
+});
+
+app.post("/api/campaigns", (req, res) => {
+  const { name, industry, location, leadTarget } = req.body || {};
+  if (!name || !industry || !location || !leadTarget) {
+    return res.status(400).json({ ok: false, error: "Missing fields" });
+  }
+
+  const db = readDB();
+  const campaign = {
+    id: uid("camp"),
+    name,
+    industry,
+    location,
+    leadTarget: Number(leadTarget),
+    status: "draft", // draft -> ready -> calling -> complete
+    createdAt: new Date().toISOString(),
+    stats: { callsToday: 0, conversations: 0, appointments: 0 },
+    leads: [] // filled by scrape/build
+  };
+
+  db.campaigns.unshift(campaign);
+  writeDB(db);
+
+  res.json({ ok: true, campaign });
+});
+
+app.get("/api/campaigns/:id", (req, res) => {
+  const db = readDB();
+  const campaign = db.campaigns.find((c) => c.id === req.params.id);
+  if (!campaign) return res.status(404).json({ ok: false, error: "Not found" });
+  res.json({ ok: true, campaign });
+});
+
+// -----------------------
+// API: Build List (SCRAPE)
+// Replace this with your real directory scrape logic.
+// -----------------------
+app.post("/api/campaigns/:id/build", async (req, res) => {
+  const db = readDB();
+  const campaign = db.campaigns.find((c) => c.id === req.params.id);
+  if (!campaign) return res.status(404).json({ ok: false, error: "Not found" });
+
+  // STUB: fake leads
+  const total = Math.min(Math.max(Number(campaign.leadTarget) || 25, 5), 500);
+  const sampleNames = [
+    "Power Pro", "Ritz", "BlueWave", "Summit", "Atlas", "PrimeLine", "WestCo", "Canyon", "Coastal", "Apex"
+  ];
+  const industries = {
+    Electricians: "Electric",
+    Plumbers: "Plumbing",
+    Roofers: "Roofing",
+    HVAC: "HVAC",
+    "General Contractors": "GC"
+  };
+
+  campaign.leads = Array.from({ length: total }, (_, i) => {
+    const base = sampleNames[i % sampleNames.length];
+    const label = industries[campaign.industry] || campaign.industry;
+    return {
+      id: uid("lead"),
+      businessName: `${base} ${label} #${i + 1}`,
+      phone: `(${200 + (i % 50)}) 555-${String(1000 + (i % 9000)).slice(-4)}`,
+      website: `https://example.com/${encodeURIComponent(base.toLowerCase())}`,
+      status: "new" // new, queued, called, no_answer, voicemail, interested, booked
+    };
+  });
+
+  campaign.status = "ready";
+  writeDB(db);
+
+  res.json({ ok: true, campaign });
+});
+
+// -----------------------
+// API: Leads Update (remove / queue)
+// -----------------------
+app.post("/api/campaigns/:id/leads/update", (req, res) => {
+  const { updates } = req.body || {};
+  if (!Array.isArray(updates)) return res.status(400).json({ ok: false, error: "updates must be array" });
+
+  const db = readDB();
+  const campaign = db.campaigns.find((c) => c.id === req.params.id);
+  if (!campaign) return res.status(404).json({ ok: false, error: "Not found" });
+
+  const byId = new Map(campaign.leads.map((l) => [l.id, l]));
+  for (const u of updates) {
+    const lead = byId.get(u.id);
+    if (!lead) continue;
+    if (u.remove === true) {
+      // mark removed
+      lead.status = "removed";
+    }
+    if (u.status) {
+      lead.status = u.status;
+    }
+  }
+
+  // physically filter removed for simplicity
+  campaign.leads = campaign.leads.filter((l) => l.status !== "removed");
+
+  writeDB(db);
+  res.json({ ok: true, campaign });
+});
+
+// -----------------------
+// API: Start/Stop Calling (VAPI)
+// Replace with your real VAPI call queue + webhooks.
+// -----------------------
+app.post("/api/campaigns/:id/call/start", (req, res) => {
+  const db = readDB();
+  const campaign = db.campaigns.find((c) => c.id === req.params.id);
+  if (!campaign) return res.status(404).json({ ok: false, error: "Not found" });
+
+  const queue = campaign.leads.filter((l) => l.status === "queued" || l.status === "new");
+  if (queue.length === 0) return res.status(400).json({ ok: false, error: "No leads to call" });
+
+  campaign.status = "calling";
+  db.calls[campaign.id] = {
+    running: true,
+    startedAt: Date.now(),
+    currentLead: queue[0],
+    transcript: [
+      { t: Date.now(), who: "system", text: "Dialer started." }
+    ]
+  };
+
+  writeDB(db);
+  res.json({ ok: true });
+});
+
+app.post("/api/campaigns/:id/call/stop", (req, res) => {
+  const db = readDB();
+  const callState = db.calls[req.params.id];
+  if (callState) callState.running = false;
+
+  const campaign = db.campaigns.find((c) => c.id === req.params.id);
+  if (campaign) campaign.status = "ready";
+
+  writeDB(db);
+  res.json({ ok: true });
+});
+
+app.get("/api/campaigns/:id/call/status", (req, res) => {
+  const db = readDB();
+  const callState = db.calls[req.params.id];
+  if (!callState) return res.json({ ok: true, running: false });
+
+  // STUB: simulate transcript growth + rotating lead outcomes
+  if (callState.running) {
+    const db2 = readDB();
+    const campaign = db2.campaigns.find((c) => c.id === req.params.id);
+    if (campaign) {
+      const now = Date.now();
+      const elapsed = now - callState.startedAt;
+
+      // add a line every ~2.5s
+      if (!callState._lastLineAt) callState._lastLineAt = 0;
+      if (elapsed - callState._lastLineAt > 2500) {
+        callState._lastLineAt = elapsed;
+        const lines = [
+          "Hi — is this the owner?",
+          "Totally understand. Quick question: are you taking on new jobs right now?",
+          "What area do you usually service?",
+          "If I sent a couple leads this week, would that help?",
+          "Sounds good — I’ll follow up by text."
+        ];
+        callState.transcript.push({
+          t: now,
+          who: Math.random() > 0.5 ? "agent" : "lead",
+          text: lines[Math.floor(Math.random() * lines.length)]
+        });
+      }
+
+      // advance lead every ~14s
+      if (!callState._lastAdvanceAt) callState._lastAdvanceAt = 0;
+      if (elapsed - callState._lastAdvanceAt > 14000) {
+        callState._lastAdvanceAt = elapsed;
+
+        // mark current lead outcome
+        const outcomes = ["no_answer", "voicemail", "interested", "booked", "called"];
+        const outcome = outcomes[Math.floor(Math.random() * outcomes.length)];
+
+        const idx = campaign.leads.findIndex((l) => l.id === callState.currentLead?.id);
+        if (idx >= 0) {
+          campaign.leads[idx].status = outcome;
+          campaign.stats.callsToday += 1;
+          if (outcome === "interested") campaign.stats.conversations += 1;
+          if (outcome === "booked") {
+            campaign.stats.conversations += 1;
+            campaign.stats.appointments += 1;
+          }
+        }
+
+        // next queued/new lead
+        const remaining = campaign.leads.filter((l) => l.status === "queued" || l.status === "new");
+        callState.currentLead = remaining[0] || null;
+
+        callState.transcript.push({
+          t: now,
+          who: "system",
+          text: callState.currentLead ? `Next up: ${callState.currentLead.businessName}` : "Queue finished."
+        });
+
+        if (!callState.currentLead) {
+          callState.running = false;
+          campaign.status = "complete";
+        }
+
+        writeDB(db2);
+      } else {
+        writeDB(db2);
+      }
+    }
+  }
+
+  const db3 = readDB();
+  const cstate = db3.calls[req.params.id];
+  res.json({
+    ok: true,
+    running: !!cstate?.running,
+    currentLead: cstate?.currentLead || null,
+    transcript: cstate?.transcript || [],
+    startedAt: cstate?.startedAt || null
+  });
+});
+
+// Fallback to SPA index
+app.get("*", (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "index.html"));
+});
+
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => console.log(`✅ Running on http://localhost:${PORT}`));
+
+
+⸻
+
+2) Frontend files
+
+public/index.html
+
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Campaign Dialer</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="app"></div>
+
+  <!-- tiny sound + confetti friendly -->
+  <audio id="popSound" preload="auto">
+    <source src="data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=" type="audio/wav">
+  </audio>
+
+  <script src="/app.js"></script>
+</body>
+</html>
+
+public/styles.css
+
+:root{
+  --bg:#ffffff;
+  --text:#0b0f19;
+  --muted:#667085;
+  --border:#e6e8ee;
+  --card:#ffffff;
+  --soft:#f6f7fb;
+  --accent:#2563eb; /* change this only */
+  --accent2:#16a34a;
+  --danger:#ef4444;
+  --shadow: 0 14px 40px rgba(15,23,42,0.08);
+  --radius:14px;
+}
+
+*{box-sizing:border-box}
+html,body{height:100%}
+body{
+  margin:0;
+  font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "Apple Color Emoji","Segoe UI Emoji";
+  background: linear-gradient(180deg, #ffffff 0%, #fbfbfe 100%);
+  color:var(--text);
+}
+
+a{color:inherit; text-decoration:none}
+button,input,select{font:inherit}
+
+.container{max-width:1100px; margin:0 auto; padding:24px}
+.topbar{
+  position:sticky; top:0; z-index:10;
+  background: rgba(255,255,255,0.86);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--border);
+}
+.topbar-inner{
+  max-width:1100px; margin:0 auto;
+  padding:14px 24px;
+  display:flex; align-items:center; justify-content:space-between; gap:16px;
+}
+.brand{
+  display:flex; align-items:center; gap:10px; font-weight:800; letter-spacing:-0.02em;
+}
+.logo{
+  width:34px; height:34px; border-radius:10px;
+  background: radial-gradient(circle at 30% 30%, rgba(37,99,235,1) 0%, rgba(16,185,129,1) 55%, rgba(245,158,11,1) 100%);
+  box-shadow: 0 10px 22px rgba(37,99,235,0.18);
+}
+.nav{
+  display:flex; align-items:center; gap:10px; color:var(--muted);
+}
+.pill{
+  padding:8px 10px; border-radius:999px;
+  border:1px solid var(--border);
+  background:#fff;
+  cursor:pointer;
+  transition: transform .08s ease, box-shadow .15s ease, border-color .15s ease;
+}
+.pill:hover{transform: translateY(-1px); box-shadow:0 10px 18px rgba(2,6,23,.06)}
+.pill.active{border-color: rgba(37,99,235,0.35); color: var(--text)}
+.right{
+  display:flex; align-items:center; gap:10px;
+}
+
+.card{
+  background:var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+.card.pad{padding:18px}
+.hstack{display:flex; align-items:center; gap:12px}
+.vstack{display:flex; flex-direction:column; gap:12px}
+.grid{
+  display:grid; grid-template-columns: 1.2fr 0.8fr; gap:16px;
+}
+@media (max-width: 900px){
+  .grid{grid-template-columns:1fr}
+}
+
+.h1{
+  font-size: 28px;
+  letter-spacing:-0.03em;
+  margin:0;
+}
+.sub{
+  margin:0; color:var(--muted); line-height:1.45;
+}
+.kpi{
+  display:grid; grid-template-columns: repeat(4, 1fr); gap:12px;
+}
+@media (max-width: 900px){ .kpi{grid-template-columns: repeat(2, 1fr)} }
+.kpi .box{
+  padding:14px; border-radius: 14px;
+  border:1px solid var(--border);
+  background: linear-gradient(180deg, #fff, #fbfbff);
+}
+.kpi .num{font-weight:800; font-size:20px}
+.kpi .lbl{color:var(--muted); font-size:13px; margin-top:4px}
+
+.primary{
+  background: var(--accent);
+  color:#fff;
+  border:none;
+  padding: 12px 14px;
+  border-radius: 12px;
+  cursor:pointer;
+  font-weight:700;
+  transition: transform .08s ease, filter .15s ease;
+}
+.primary:hover{transform: translateY(-1px); filter: brightness(0.98)}
+.primary:disabled{opacity:.6; cursor:not-allowed; transform:none}
+
+.secondary{
+  background:#fff;
+  color:var(--text);
+  border:1px solid var(--border);
+  padding: 12px 14px;
+  border-radius: 12px;
+  cursor:pointer;
+  font-weight:700;
+}
+.danger{
+  background: var(--danger);
+  color:#fff;
+  border:none;
+  padding: 12px 14px;
+  border-radius: 12px;
+  cursor:pointer;
+  font-weight:700;
+}
+
+.field label{
+  display:block;
+  font-size:13px;
+  color:var(--muted);
+  margin-bottom:6px;
+}
+.field input, .field select{
+  width:100%;
+  padding: 12px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background:#fff;
+  outline:none;
+}
+.field input:focus, .field select:focus{
+  border-color: rgba(37,99,235,0.45);
+  box-shadow: 0 0 0 4px rgba(37,99,235,0.10);
+}
+.row{display:grid; grid-template-columns: 1fr 1fr; gap:12px}
+@media (max-width: 700px){ .row{grid-template-columns:1fr} }
+
+.table{
+  width:100%;
+  border-collapse: collapse;
+  overflow:hidden;
+  border-radius: 14px;
+  border:1px solid var(--border);
+}
+.table th, .table td{
+  padding: 12px;
+  border-bottom:1px solid var(--border);
+  font-size:14px;
+}
+.table th{
+  text-align:left;
+  color:var(--muted);
+  font-weight:700;
+  background: #fafbff;
+}
+.table tr:hover td{ background: #fbfcff; }
+.badge{
+  display:inline-flex; align-items:center; gap:6px;
+  padding: 6px 10px;
+  border-radius:999px;
+  font-size:12px; font-weight:700;
+  border:1px solid var(--border);
+  background:#fff;
+}
+.dot{width:8px; height:8px; border-radius:50%}
+.dot.new{background:#94a3b8}
+.dot.queued{background: var(--accent)}
+.dot.called{background:#22c55e}
+.dot.voicemail{background:#f59e0b}
+.dot.no_answer{background:#64748b}
+.dot.interested{background:#16a34a}
+.dot.booked{background:#10b981}
+
+.toastwrap{
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  display:flex;
+  flex-direction:column;
+  gap:10px;
+  z-index: 50;
+}
+.toast{
+  min-width: 240px;
+  max-width: 360px;
+  padding: 12px 12px;
+  border-radius: 14px;
+  background: #0b0f19;
+  color:#fff;
+  box-shadow: 0 18px 50px rgba(2,6,23,.30);
+}
+.toast .t{font-weight:800}
+.toast .d{opacity:.85; font-size:13px; margin-top:4px}
+
+.progress{
+  width:100%;
+  height:10px;
+  background: #eef1f7;
+  border-radius:999px;
+  overflow:hidden;
+  border:1px solid var(--border);
+}
+.progress > div{
+  height:100%;
+  width:0%;
+  background: linear-gradient(90deg, var(--accent), #22c55e);
+  border-radius:999px;
+  transition: width .35s ease;
+}
+
+.funbar{
+  display:flex; align-items:center; justify-content:space-between; gap:12px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: linear-gradient(180deg, #fff, #fbfbff);
+}
+.funleft{display:flex; align-items:center; gap:10px}
+.star{
+  width:34px; height:34px; border-radius:12px;
+  background: radial-gradient(circle at 30% 30%, #facc15 0%, #f97316 60%, #ef4444 100%);
+  box-shadow: 0 14px 30px rgba(249,115,22,0.20);
+}
+.small{font-size:12px; color:var(--muted)}
+.big{font-weight:900; letter-spacing:-0.02em}
+
+.confetti{
+  position: fixed;
+  inset: 0;
+  pointer-events:none;
+  overflow:hidden;
+  z-index: 60;
+}
+.confetti i{
+  position:absolute;
+  width:10px; height:14px;
+  border-radius: 3px;
+  opacity:0.95;
+  animation: fall 900ms linear forwards;
+}
+@keyframes fall{
+  from{ transform: translateY(-20px) rotate(0deg); opacity:1; }
+  to{ transform: translateY(110vh) rotate(320deg); opacity:0; }
+}
+
+public/app.js
+
+// ------------------------------------------------------
+// Simple SPA + clean UI + light gamification
+// No frameworks. Paste-and-run.
+// ------------------------------------------------------
+
+const $ = (sel) => document.querySelector(sel);
+
+const api = {
+  async getCampaigns() {
+    return fetch("/api/campaigns").then(r => r.json());
+  },
+  async createCampaign(payload) {
+    return fetch("/api/campaigns", { method:"POST", headers:{ "Content-Type":"application/json" }, body: JSON.stringify(payload)}).then(r=>r.json());
+  },
+  async getCampaign(id) {
+    return fetch(`/api/campaigns/${id}`).then(r=>r.json());
+  },
+  async buildList(id) {
+    return fetch(`/api/campaigns/${id}/build`, { method:"POST" }).then(r=>r.json());
+  },
+  async updateLeads(id, updates) {
+    return fetch(`/api/campaigns/${id}/leads/update`, { method:"POST", headers:{ "Content-Type":"application/json" }, body: JSON.stringify({ updates })}).then(r=>r.json());
+  },
+  async startCalling(id) {
+    return fetch(`/api/campaigns/${id}/call/start`, { method:"POST" }).then(r=>r.json());
+  },
+  async stopCalling(id) {
+    return fetch(`/api/campaigns/${id}/call/stop`, { method:"POST" }).then(r=>r.json());
+  },
+  async callStatus(id) {
+    return fetch(`/api/campaigns/${id}/call/status`).then(r=>r.json());
+  }
+};
+
+const store = {
+  get(key, fallback=null){
+    try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; }
+  },
+  set(key, val){ localStorage.setItem(key, JSON.stringify(val)); }
+};
+
+// ------------------ Gamification ------------------
+const game = {
+  state: store.get("game_state", {
+    xp: 0,
+    level: 1,
+    streak: 0,
+    badges: {},
+    sound: true,
+    lastActionDay: null
+  }),
+  save(){ store.set("game_state", this.state); },
+  todayKey(){
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+  },
+  bumpStreak(){
+    const today = this.todayKey();
+    const last = this.state.lastActionDay;
+    if (!last) {
+      this.state.streak = 1;
+    } else {
+      // if same day, keep streak
+      if (last === today) return;
+      const lastDate = new Date(last + "T00:00:00");
+      const todayDate = new Date(today + "T00:00:00");
+      const diffDays = Math.round((todayDate - lastDate) / (1000*60*60*24));
+      this.state.streak = diffDays === 1 ? (this.state.streak + 1) : 1;
+    }
+    this.state.lastActionDay = today;
+  },
+  awardXP(amount, reason){
+    this.bumpStreak();
+    this.state.xp += amount;
+
+    const before = this.state.level;
+    const needed = (lvl) => 120 + (lvl-1)*80;
+
+    while (this.state.xp >= needed(this.state.level)) {
+      this.state.xp -= needed(this.state.level);
+      this.state.level += 1;
+    }
+
+    this.save();
+
+    toast("XP earned", `+${amount} XP · ${reason}`);
+    pop();
+    if (this.state.level > before) {
+      confetti();
+      toast("Level up!", `You’re now Level ${this.state.level}. Keep cooking.`);
+    }
+  },
+  badge(key, title, desc){
+    if (this.state.badges[key]) return;
+    this.state.badges[key] = { title, desc, t: Date.now() };
+    this.save();
+    confetti();
+    toast(`🏅 Badge: ${title}`, desc);
+    pop();
+  }
+};
+
+function pop(){
+  if (!game.state.sound) return;
+  const el = $("#popSound");
+  if (el) { el.currentTime = 0; el.play().catch(()=>{}); }
+}
+
+function confetti(){
+  const wrap = document.createElement("div");
+  wrap.className = "confetti";
+  const colors = ["#2563eb","#22c55e","#f59e0b","#ef4444","#a855f7"];
+  const n = 60;
+  for (let i=0;i<n;i++){
+    const p = document.createElement("i");
+    const left = Math.random()*100;
+    const delay = Math.random()*120;
+    const c = colors[Math.floor(Math.random()*colors.length)];
+    p.style.left = left + "vw";
+    p.style.top = (-10 - Math.random()*20) + "px";
+    p.style.background = c;
+    p.style.animationDelay = delay + "ms";
+    p.style.transform = `rotate(${Math.random()*180}deg)`;
+    wrap.appendChild(p);
+  }
+  document.body.appendChild(wrap);
+  setTimeout(()=> wrap.remove(), 1100);
+}
+
+function toast(title, desc){
+  let tw = $(".toastwrap");
+  if (!tw){
+    tw = document.createElement("div");
+    tw.className = "toastwrap";
+    document.body.appendChild(tw);
+  }
+  const t = document.createElement("div");
+  t.className = "toast";
+  t.innerHTML = `<div class="t">${escapeHtml(title)}</div><div class="d">${escapeHtml(desc)}</div>`;
+  tw.appendChild(t);
+  setTimeout(()=> t.remove(), 3200);
+}
+
+function escapeHtml(s){
+  return String(s).replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[m]));
+}
+
+// ------------------ Router ------------------
+const routes = {
+  "#/": renderDashboard,
+  "#/new": renderNewCampaign,
+  "#/review": renderReview,
+  "#/call": renderCall,
+  "#/results": renderResults
+};
+
+let state = {
+  campaigns: [],
+  selectedCampaignId: store.get("selected_campaign_id", null),
+  selectedLeadIds: new Set(),
+  poller: null
+};
+
+function setSelectedCampaign(id){
+  state.selectedCampaignId = id;
+  store.set("selected_campaign_id", id);
+}
+
+function nav(hash){
+  location.hash = hash;
+}
+
+window.addEventListener("hashchange", () => render());
+window.addEventListener("load", () => {
+  if (!location.hash) location.hash = "#/";
+  render();
+});
+
+async function render(){
+  stopPoll();
+  const fn = routes[location.hash] || renderDashboard;
+  await fn();
+}
+
+// ------------------ UI Shell ------------------
+function layout(contentHtml, activeTab){
+  const level = game.state.level;
+  const xp = game.state.xp;
+  const needed = 120 + (level-1)*80;
+  const pct = Math.max(0, Math.min(100, Math.round((xp/needed)*100)));
+
+  $("#app").innerHTML = `
+    <div class="topbar">
+      <div class="topbar-inner">
+        <div class="brand" onclick="location.hash='#/'" style="cursor:pointer;">
+          <div class="logo"></div>
+          <div>
+            <div style="line-height:1.05;">Campaign Dialer</div>
+            <div class="small">Build lists · Start calls · Track wins</div>
+          </div>
+        </div>
+
+        <div class="nav">
+          <div class="pill ${activeTab==="lists"?"active":""}" onclick="location.hash='#/'">Lists</div>
+          <div class="pill ${activeTab==="call"?"active":""}" onclick="location.hash='${state.selectedCampaignId ? "#/call" : "#/"}'">Calls</div>
+          <div class="pill ${activeTab==="results"?"active":""}" onclick="location.hash='${state.selectedCampaignId ? "#/results" : "#/"}'">Results</div>
+        </div>
+
+        <div class="right">
+          <div class="pill" title="Toggle sound" onclick="window.__toggleSound()">
+            ${game.state.sound ? "🔊 Sound" : "🔇 Sound"}
+          </div>
+          <div class="pill" title="Your streak">🔥 ${game.state.streak || 0}</div>
+          <div class="pill" title="Your level">⭐ L${level}</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="container">
+      <div class="funbar">
+        <div class="funleft">
+          <div class="star"></div>
+          <div>
+            <div class="big">Momentum</div>
+            <div class="small">Level ${level} · ${xp}/${needed} XP · Streak ${game.state.streak || 0} days</div>
+            <div class="progress" style="margin-top:8px;"><div style="width:${pct}%"></div></div>
+          </div>
+        </div>
+        <div class="hstack">
+          <button class="secondary" onclick="location.hash='#/new'">+ New Campaign</button>
+          <button class="primary" onclick="window.__quickStart()">🚀 Quick Start</button>
+        </div>
+      </div>
+
+      <div style="height:14px"></div>
+
+      ${contentHtml}
+    </div>
+  `;
+}
+
+window.__toggleSound = () => {
+  game.state.sound = !game.state.sound;
+  game.save();
+  render();
+};
+
+window.__quickStart = async () => {
+  nav("#/new");
+};
+
+// ------------------ Pages ------------------
+async function renderDashboard(){
+  const data = await api.getCampaigns();
+  state.campaigns = data.campaigns || [];
+
+  const active = state.campaigns.find(c => c.id === state.selectedCampaignId) || state.campaigns[0] || null;
+  if (active) setSelectedCampaign(active.id);
+
+  const totals = summarize(state.campaigns);
+
+  const cards = state.campaigns.map(c => campaignCard(c)).join("");
+
+  layout(`
+    <div class="grid">
+      <div class="card pad">
+        <div class="hstack" style="justify-content:space-between;">
+          <div>
+            <h1 class="h1">Your campaigns</h1>
+            <p class="sub">Create a list in under a minute, then press start. Keep it simple. Keep it moving.</p>
+          </div>
+          <button class="primary" onclick="location.hash='#/new'">Start New Campaign</button>
+        </div>
+
+        <div style="height:14px"></div>
+
+        <div class="kpi">
+          <div class="box">
+            <div class="num">${totals.active}</div>
+            <div class="lbl">Active campaigns</div>
+          </div>
+          <div class="box">
+            <div class="num">${totals.callsToday}</div>
+            <div class="lbl">Calls today</div>
+          </div>
+          <div class="box">
+            <div class="num">${totals.conversations}</div>
+            <div class="lbl">Conversations</div>
+          </div>
+          <div class="box">
+            <div class="num">${totals.appointments}</div>
+            <div class="lbl">Appointments</div>
+          </div>
+        </div>
+
+        <div style="height:14px"></div>
+
+        <div class="vstack">
+          ${cards || `<div class="sub">No campaigns yet. Hit “Start New Campaign”.</div>`}
+        </div>
+      </div>
+
+      <div class="vstack">
+        <div class="card pad">
+          <div class="big">Badges</div>
+          <div class="small">Tiny wins that keep people engaged.</div>
+          <div style="height:10px"></div>
+          ${renderBadges()}
+        </div>
+
+        <div class="card pad">
+          <div class="big">The vibe</div>
+          <div class="small">This tool should feel exciting, not technical.</div>
+          <div style="height:10px"></div>
+          <div class="sub">
+            ✅ Build list<br/>
+            ✅ Review leads<br/>
+            ✅ Start calling<br/>
+            ✅ Track results<br/><br/>
+            Everything else stays behind the curtain.
+          </div>
+        </div>
+      </div>
+    </div>
+  `, "lists");
+}
+
+function campaignCard(c){
+  const selected = c.id === state.selectedCampaignId;
+  const leadCount = (c.leads || []).length;
+  const status = c.status || "draft";
+  const statusLabel = status === "draft" ? "Draft" : status === "ready" ? "Ready" : status === "calling" ? "Calling" : status === "complete" ? "Complete" : status;
+
+  return `
+    <div class="card pad" style="border-color:${selected ? "rgba(37,99,235,0.35)" : "var(--border)"};">
+      <div class="hstack" style="justify-content:space-between;">
+        <div>
+          <div class="big">${escapeHtml(c.name)}</div>
+          <div class="small">${escapeHtml(c.industry)} · ${escapeHtml(c.location)} · ${leadCount} leads</div>
+          <div style="height:8px"></div>
+          <span class="badge"><span class="dot ${statusDot(status)}"></span>${statusLabel}</span>
+        </div>
+        <div class="hstack">
+          <button class="secondary" onclick="window.__openCampaign('${c.id}')">Open</button>
+          <button class="primary" onclick="window.__goNext('${c.id}')">Continue</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+window.__openCampaign = (id) => {
+  setSelectedCampaign(id);
+  toast("Campaign selected", "You’re locked in.");
+  render();
+};
+
+window.__goNext = async (id) => {
+  setSelectedCampaign(id);
+  const c = await api.getCampaign(id);
+  const status = c.campaign?.status;
+  if (status === "draft") nav("#/new");
+  else if (status === "ready") nav("#/review");
+  else if (status === "calling") nav("#/call");
+  else nav("#/results");
+};
+
+async function renderNewCampaign(){
+  layout(`
+    <div class="card pad">
+      <div class="hstack" style="justify-content:space-between;">
+        <div>
+          <h1 class="h1">Start a campaign</h1>
+          <p class="sub">Answer 4 simple questions. We do the hard part behind the scenes.</p>
+        </div>
+        <button class="secondary" onclick="location.hash='#/'">Back</button>
+      </div>
+
+      <div style="height:16px"></div>
+
+      <div class="row">
+        <div class="field">
+          <label>Who do you want to contact?</label>
+          <select id="industry">
+            <option>Electricians</option>
+            <option>Plumbers</option>
+            <option>Roofers</option>
+            <option>HVAC</option>
+            <option>General Contractors</option>
+            <option>Custom</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Where?</label>
+          <input id="location" placeholder="Los Angeles, CA" />
+        </div>
+      </div>
+
+      <div class="row">
+        <div class="field">
+          <label>How many leads?</label>
+          <input id="leadTarget" type="number" min="5" max="500" value="50" />
+        </div>
+        <div class="field">
+          <label>Campaign name</label>
+          <input id="name" placeholder="LA Electricians - March" />
+        </div>
+      </div>
+
+      <div style="height:10px"></div>
+
+      <div class="hstack" style="justify-content:flex-end;">
+        <button class="primary" onclick="window.__createCampaign()">🔎 Build my list</button>
+      </div>
+
+      <div style="height:8px"></div>
+      <div class="small">Tip: Keep names simple. Industry + City is perfect.</div>
+    </div>
+  `, "lists");
+}
+
+window.__createCampaign = async () => {
+  const industry = $("#industry").value;
+  const location = $("#location").value.trim() || "San Diego, CA";
+  const leadTarget = Number($("#leadTarget").value || 50);
+  const name = ($("#name").value.trim() || `${industry} · ${location}`);
+
+  const created = await api.createCampaign({ name, industry, location, leadTarget });
+  if (!created.ok) return toast("Couldn’t create campaign", created.error || "Try again.");
+
+  setSelectedCampaign(created.campaign.id);
+  game.awardXP(35, "Campaign created");
+
+  // Build list immediately (one-click magic)
+  toast("Building your list", "Give it a second…");
+  const built = await api.buildList(created.campaign.id);
+  if (!built.ok) return toast("Build failed", built.error || "Try again.");
+
+  game.awardXP(75, "List built");
+  game.badge("builder", "List Builder", "You built your first list.");
+
+  nav("#/review");
+};
+
+async function renderReview(){
+  if (!state.selectedCampaignId) return nav("#/");
+
+  const data = await api.getCampaign(state.selectedCampaignId);
+  const c = data.campaign;
+  if (!c) return nav("#/");
+
+  const leads = (c.leads || []).slice(0, 2000); // UI cap
+  state.selectedLeadIds = new Set();
+
+  layout(`
+    <div class="card pad">
+      <div class="hstack" style="justify-content:space-between;">
+        <div>
+          <h1 class="h1">Review leads</h1>
+          <p class="sub">${escapeHtml(c.name)} · ${leads.length} leads</p>
+        </div>
+        <div class="hstack">
+          <button class="secondary" onclick="location.hash='#/'">Back</button>
+          <button class="primary" onclick="window.__startCalling()">🚀 Start calling</button>
+        </div>
+      </div>
+
+      <div style="height:12px"></div>
+
+      <div class="hstack" style="justify-content:space-between; flex-wrap:wrap;">
+        <div class="small">Select leads to remove or queue. If you do nothing, we’ll call everyone.</div>
+        <div class="hstack">
+          <button class="secondary" onclick="window.__queueSelected()">Add to queue</button>
+          <button class="secondary" onclick="window.__queueAll()">Queue all</button>
+          <button class="danger" onclick="window.__removeSelected()">Remove selected</button>
+        </div>
+      </div>
+
+      <div style="height:10px"></div>
+
+      <table class="table">
+        <thead>
+          <tr>
+            <th style="width:46px;"></th>
+            <th>Business</th>
+            <th>Phone</th>
+            <th>Website</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${leads.map(l => leadRow(l)).join("")}
+        </tbody>
+      </table>
+    </div>
+  `, "lists");
+}
+
+function leadRow(l){
+  const dotClass = l.status || "new";
+  return `
+    <tr>
+      <td>
+        <input type="checkbox" onchange="window.__toggleLead('${l.id}', this.checked)" />
+      </td>
+      <td>${escapeHtml(l.businessName)}</td>
+      <td>${escapeHtml(l.phone || "")}</td>
+      <td>${l.website ? `<a href="${l.website}" target="_blank" class="badge">Visit</a>` : ""}</td>
+      <td><span class="badge"><span class="dot ${dotClass}"></span>${prettyStatus(dotClass)}</span></td>
+    </tr>
+  `;
+}
+
+window.__toggleLead = (id, checked) => {
+  if (checked) state.selectedLeadIds.add(id);
+  else state.selectedLeadIds.delete(id);
+};
+
+window.__queueSelected = async () => {
+  const ids = Array.from(state.selectedLeadIds);
+  if (ids.length === 0) return toast("No leads selected", "Select at least one lead.");
+  const updates = ids.map(id => ({ id, status: "queued" }));
+  const out = await api.updateLeads(state.selectedCampaignId, updates);
+  if (!out.ok) return toast("Update failed", out.error || "Try again.");
+  game.awardXP(10, "Leads queued");
+  if (ids.length >= 25) game.badge("quarter_stack", "Stack Builder", "Queued 25+ leads at once.");
+  nav("#/review");
+};
+
+window.__queueAll = async () => {
+  const data = await api.getCampaign(state.selectedCampaignId);
+  const leads = data.campaign?.leads || [];
+  const updates = leads.map(l => ({ id: l.id, status: "queued" }));
+  const out = await api.updateLeads(state.selectedCampaignId, updates);
+  if (!out.ok) return toast("Update failed", out.error || "Try again.");
+  game.awardXP(25, "Queue filled");
+  game.badge("full_queue", "Full Queue", "Queued the whole list.");
+  nav("#/review");
+};
+
+window.__removeSelected = async () => {
+  const ids = Array.from(state.selectedLeadIds);
+  if (ids.length === 0) return toast("No leads selected", "Select leads to remove.");
+  const updates = ids.map(id => ({ id, remove: true }));
+  const out = await api.updateLeads(state.selectedCampaignId, updates);
+  if (!out.ok) return toast("Remove failed", out.error || "Try again.");
+  game.awardXP(8, "List cleaned");
+  nav("#/review");
+};
+
+window.__startCalling = async () => {
+  const out = await api.startCalling(state.selectedCampaignId);
+  if (!out.ok) return toast("Can’t start", out.error || "Try again.");
+  game.awardXP(40, "Dialer started");
+  game.badge("first_launch", "Launch", "You started your first calling session.");
+  nav("#/call");
+};
+
+async function renderCall(){
+  if (!state.selectedCampaignId) return nav("#/");
+
+  const data = await api.getCampaign(state.selectedCampaignId);
+  const c = data.campaign;
+  if (!c) return nav("#/");
+
+  layout(`
+    <div class="grid">
+      <div class="card pad">
+        <div class="hstack" style="justify-content:space-between;">
+          <div>
+            <h1 class="h1">Calling</h1>
+            <p class="sub">${escapeHtml(c.name)}</p>
+          </div>
+          <div class="hstack">
+            <button class="secondary" onclick="location.hash='#/review'">Review leads</button>
+            <button class="danger" onclick="window.__stopCalling()">Stop</button>
+          </div>
+        </div>
+
+        <div style="height:14px"></div>
+
+        <div class="card pad" style="box-shadow:none; background:var(--soft); border-style:dashed;">
+          <div class="small">Now dialing</div>
+          <div id="nowDialing" class="big" style="margin-top:6px;">Loading…</div>
+          <div id="nowMeta" class="small" style="margin-top:6px;"></div>
+        </div>
+
+        <div style="height:12px"></div>
+
+        <div class="card pad" style="box-shadow:none;">
+          <div class="big">Live transcript</div>
+          <div class="small">This is what your customer sees as “magic”. Keep it clean.</div>
+          <div style="height:10px"></div>
+          <div id="transcript" style="height:280px; overflow:auto; padding:12px; border-radius:14px; border:1px solid var(--border); background:#fff;"></div>
+        </div>
+      </div>
+
+      <div class="vstack">
+        <div class="card pad">
+          <div class="big">Session stats</div>
+          <div class="small">Wins feel good. Show them.</div>
+          <div style="height:12px"></div>
+          <div id="stats" class="kpi" style="grid-template-columns: repeat(2, 1fr);"></div>
+        </div>
+
+        <div class="card pad">
+          <div class="big">Power controls</div>
+          <div class="small">Simple enough for anyone to use.</div>
+          <div style="height:12px"></div>
+          <div class="hstack">
+            <button class="primary" onclick="window.__miniBoost()">⚡ Mini boost</button>
+            <button class="secondary" onclick="location.hash='#/results'">View results</button>
+          </div>
+          <div style="height:10px"></div>
+          <div class="small">Mini boost is a “fun button” — it just awards XP to keep users engaged.</div>
+        </div>
+      </div>
+    </div>
+  `, "call");
+
+  startPoll();
+}
+
+window.__stopCalling = async () => {
+  await api.stopCalling(state.selectedCampaignId);
+  game.awardXP(15, "Session stopped");
+  nav("#/results");
+};
+
+window.__miniBoost = () => {
+  game.awardXP(12, "Mini boost");
+  if (Math.random() > 0.7) confetti();
+};
+
+function startPoll(){
+  stopPoll();
+  state.poller = setInterval(async () => {
+    const s = await api.callStatus(state.selectedCampaignId);
+    if (!s.ok) return;
+    updateCallUI(s);
+    // micro-rewards when running (keep it subtle)
+    if (s.running && Math.random() > 0.88) game.awardXP(2, "Momentum");
+    if (!s.running && location.hash === "#/call") {
+      game.badge("queue_done", "Clear Queue", "You finished the call queue.");
+      nav("#/results");
+    }
+  }, 1200);
+}
+
+function stopPoll(){
+  if (state.poller) clearInterval(state.poller);
+  state.poller = null;
+}
+
+function updateCallUI(s){
+  const lead = s.currentLead;
+  $("#nowDialing").textContent = lead ? lead.businessName : "Queue finished";
+  $("#nowMeta").textContent = lead ? `${lead.phone || ""} · ${lead.website || ""}` : "Nice. On to results.";
+
+  const t = $("#transcript");
+  const lines = (s.transcript || []).slice(-80);
+  t.innerHTML = lines.map(x => {
+    const who = x.who === "system" ? "System" : (x.who === "agent" ? "Agent" : "Lead");
+    const color = x.who === "system" ? "var(--muted)" : "var(--text)";
+    return `<div style="margin-bottom:10px;">
+      <div class="small" style="color:${color}; font-weight:800;">${who}</div>
+      <div style="line-height:1.45;">${escapeHtml(x.text)}</div>
+    </div>`;
+  }).join("");
+  t.scrollTop = t.scrollHeight;
+}
+
+async function renderResults(){
+  if (!state.selectedCampaignId) return nav("#/");
+
+  const data = await api.getCampaign(state.selectedCampaignId);
+  const c = data.campaign;
+  if (!c) return nav("#/");
+
+  const leads = c.leads || [];
+  const breakdown = countStatuses(leads);
+
+  layout(`
+    <div class="card pad">
+      <div class="hstack" style="justify-content:space-between;">
+        <div>
+          <h1 class="h1">Results</h1>
+          <p class="sub">${escapeHtml(c.name)} · Clean summary people can understand instantly.</p>
+        </div>
+        <div class="hstack">
+          <button class="secondary" onclick="location.hash='#/review'">Back to leads</button>
+          <button class="primary" onclick="location.hash='#/new'">New campaign</button>
+        </div>
+      </div>
+
+      <div style="height:14px"></div>
+
+      <div class="kpi">
+        <div class="box">
+          <div class="num">${breakdown.booked}</div>
+          <div class="lbl">Appointments</div>
+        </div>
+        <div class="box">
+          <div class="num">${breakdown.interested}</div>
+          <div class="lbl">Interested</div>
+        </div>
+        <div class="box">
+          <div class="num">${breakdown.voicemail}</div>
+          <div class="lbl">Voicemails</div>
+        </div>
+        <div class="box">
+          <div class="num">${breakdown.no_answer}</div>
+          <div class="lbl">No answer</div>
+        </div>
+      </div>
+
+      <div style="height:12px"></div>
+
+      <table class="table">
+        <thead>
+          <tr>
+            <th>Business</th>
+            <th>Phone</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${leads.slice(0, 80).map(l => `
+            <tr>
+              <td>${escapeHtml(l.businessName)}</td>
+              <td>${escapeHtml(l.phone || "")}</td>
+              <td><span class="badge"><span class="dot ${l.status || "new"}"></span>${prettyStatus(l.status || "new")}</span></td>
+            </tr>
+          `).join("")}
+        </tbody>
+      </table>
+
+      <div style="height:10px"></div>
+      <div class="small">Showing first 80 leads for speed. Export/download can be added next.</div>
+    </div>
+  `, "results");
+
+  // badges based on outcomes
+  if (breakdown.booked >= 1) game.badge("first_booking", "Booked", "First appointment booked.");
+  if (breakdown.interested >= 5) game.badge("hot_list", "Hot List", "5+ interested leads.");
+}
+
+function prettyStatus(s){
+  return ({
+    new: "New",
+    queued: "Queued",
+    called: "Called",
+    no_answer: "No answer",
+    voicemail: "Voicemail",
+    interested: "Interested",
+    booked: "Booked"
+  }[s] || s);
+}
+
+function statusDot(status){
+  if (status === "draft") return "new";
+  if (status === "ready") return "queued";
+  if (status === "calling") return "interested";
+  if (status === "complete") return "called";
+  return "new";
+}
+
+function summarize(campaigns){
+  let active = 0, callsToday = 0, conversations = 0, appointments = 0;
+  for (const c of campaigns){
+    if (c.status === "ready" || c.status === "calling") active++;
+    callsToday += c.stats?.callsToday || 0;
+    conversations += c.stats?.conversations || 0;
+    appointments += c.stats?.appointments || 0;
+  }
+  return { active, callsToday, conversations, appointments };
+}
+
+function countStatuses(leads){
+  const out = { booked:0, interested:0, voicemail:0, no_answer:0 };
+  for (const l of leads){
+    if (l.status === "booked") out.booked++;
+    if (l.status === "interested") out.interested++;
+    if (l.status === "voicemail") out.voicemail++;
+    if (l.status === "no_answer") out.no_answer++;
+  }
+  return out;
+}
+
+function renderBadges(){
+  const b = game.state.badges || {};
+  const keys = Object.keys(b);
+  if (keys.length === 0) return `<div class="small">No badges yet. Create a campaign to start earning them.</div>`;
+  return `
+    <div class="vstack">
+      ${keys.slice(0, 8).map(k => `
+        <div class="badge" style="justify-content:space-between;">
+          <span>🏅 ${escapeHtml(b[k].title)}</span>
+          <span class="small">${new Date(b[k].t).toLocaleDateString()}</span>
+        </div>
+        <div class="small">${escapeHtml(b[k].desc)}</div>
+      `).join("")}
+    </div>
+  `;
+}
+
+
+⸻
+
+3) How to run in Replit
+	1.	Create a new Node.js Replit
+	2.	Paste these files exactly
+	3.	Click Run
+
+You’ll get:
+	•	Dashboard
+	•	New Campaign (one-click list build)
+	•	Lead Review
+	•	Calling screen with live transcript
+	•	Results page
+	•	Gamification (XP, Levels, Streaks, Badges, Confetti, Toasts)
+
+⸻
+
+4) Where you plug in your real logic
+
+You only need to replace the stubs in server.js:
+
+Replace list building (scrape directories)
+
+app.post("/api/campaigns/:id/build", async (req, res) => {
+  // TODO: your real scraper here
+});
+
+Replace calling (VAPI)
+
+app.post("/api/campaigns/:id/call/start", (req, res) => {
+  // TODO: create VAPI calls from queued leads
+});
+app.get("/api/campaigns/:id/call/status", (req, res) => {
+  // TODO: return real call state + transcript
+});
+
+Best practice: have VAPI webhooks POST updates into your server (call started, transcript chunk, call ended, outcome), and then your UI just polls /call/status.
+
+⸻
+
+5) If you want it EVEN MORE “fun” without getting childish
+
+Next add-ons (still clean + premium):
+	•	🎯 “Daily Goal” meter: “5 conversations today” (progress bar)
+	•	🏆 Weekly leaderboard (per rep / per team)
+	•	🎁 “Win Cards”: when a lead becomes Interested/Booked it pops a clean card + confetti
+	•	🧠 “Momentum Mode”: subtle XP for consistent usage, not spammy
+
+If you tell me what stack your Replit app is currently using (Express vs Flask vs Next), I’ll refit this to match your existing backend so it drops in with minimal file changes.
