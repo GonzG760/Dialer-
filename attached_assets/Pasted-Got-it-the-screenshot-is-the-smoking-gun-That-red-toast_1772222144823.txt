@@ -1,0 +1,244 @@
+Got it — the screenshot is the smoking gun.
+
+That red toast “Call failed 500: { message: ‘Failed to initiate call.’ }” means your own backend is throwing a 500 and returning a generic message, so you’re not seeing the real Vapi error (401, missing IDs, wrong payload, phone format, etc.). Until we bubble up Vapi’s response body, you’ll be blind.
+
+Below is an upgrade that makes this bulletproof:
+	•	Correct Vapi outbound call endpoint + payload
+	•	Validates env vars + E.164 phone format
+	•	Returns the full Vapi error JSON to the UI (no more “Failed to initiate call”)
+	•	Adds a Vapi diagnostics endpoint to verify your API key, list assistants, and list phone numbers so you can confirm IDs fast
+
+Vapi outbound calls are created by POSTing to /call with assistantId, phoneNumberId, and customer.number (E.164).  ￼
+
+⸻
+
+1) Replace your Vapi call code with this (drop-in)
+
+vapi_client.py (create or replace)
+
+import os
+import httpx
+from typing import Any, Dict, Optional
+
+VAPI_BASE = "https://api.vapi.ai"
+
+def env(name: str) -> str:
+    v = (os.getenv(name) or "").strip()
+    return v
+
+def must_env(name: str) -> str:
+    v = env(name)
+    if not v:
+        raise RuntimeError(f"Missing env var: {name}")
+    return v
+
+def headers() -> Dict[str, str]:
+    return {
+        "Authorization": f"Bearer {must_env('VAPI_API_KEY')}",
+        "Content-Type": "application/json",
+    }
+
+async def vapi_post(path: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    async with httpx.AsyncClient(timeout=40) as client:
+        r = await client.post(f"{VAPI_BASE}{path}", headers=headers(), json=payload)
+        # Always attempt JSON so we can return real error bodies
+        try:
+            data = r.json()
+        except Exception:
+            data = {"raw": r.text}
+
+        if r.status_code >= 400:
+            raise RuntimeError(f"VAPI_HTTP_{r.status_code}:{data}")
+        return data
+
+async def vapi_get(path: str) -> Dict[str, Any]:
+    async with httpx.AsyncClient(timeout=30) as client:
+        r = await client.get(f"{VAPI_BASE}{path}", headers=headers())
+        try:
+            data = r.json()
+        except Exception:
+            data = {"raw": r.text}
+
+        if r.status_code >= 400:
+            raise RuntimeError(f"VAPI_HTTP_{r.status_code}:{data}")
+        return data
+
+async def create_outbound_call(
+    customer_number_e164: str,
+    assistant_id: str,
+    phone_number_id: str,
+    assistant_overrides: Optional[Dict[str, Any]] = None,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    # Vapi Create Call endpoint
+    payload: Dict[str, Any] = {
+        "assistantId": assistant_id,
+        "phoneNumberId": phone_number_id,
+        "customer": {"number": customer_number_e164},
+    }
+    if assistant_overrides:
+        payload["assistantOverrides"] = assistant_overrides
+    if metadata:
+        payload["metadata"] = metadata
+
+    # POST /call per docs
+    return await vapi_post("/call", payload)
+
+
+⸻
+
+2) Add E.164 phone normalization (critical)
+
+Add to utils.py
+
+import phonenumbers
+
+def to_e164(phone: str, default_region="US") -> str:
+    if not phone:
+        return ""
+    p = phone.strip()
+    try:
+        num = phonenumbers.parse(p, default_region)
+        if not phonenumbers.is_valid_number(num):
+            return ""
+        return phonenumbers.format_number(num, phonenumbers.PhoneNumberFormat.E164)
+    except Exception:
+        return ""
+
+If your leads have numbers like 760... or (760) ..., this converts them properly before calling.
+
+⸻
+
+3) Update your FastAPI endpoints so the UI gets REAL errors
+
+Add/replace these routes in main.py
+
+import os
+from fastapi import Body
+from fastapi.responses import JSONResponse
+
+from utils import to_e164
+from vapi_client import create_outbound_call, vapi_get
+
+def _env(name: str) -> str:
+    return (os.getenv(name) or "").strip()
+
+@app.get("/vapi/diagnostics")
+async def vapi_diagnostics():
+    """
+    Tells you exactly what's wrong:
+    - are env vars present?
+    - does the API key work?
+    - do assistantId and phoneNumberId exist?
+    """
+    missing = [k for k in ["VAPI_API_KEY","VAPI_ASSISTANT_ID","VAPI_PHONE_NUMBER_ID"] if not _env(k)]
+    if missing:
+        return JSONResponse({"ok": False, "missing_env": missing}, status_code=400)
+
+    # Verify key by listing resources
+    try:
+        assistants = await vapi_get("/assistant")
+        phone_numbers = await vapi_get("/phone-number")
+        return JSONResponse({
+            "ok": True,
+            "assistantId": _env("VAPI_ASSISTANT_ID"),
+            "phoneNumberId": _env("VAPI_PHONE_NUMBER_ID"),
+            "assistants_count": len(assistants) if isinstance(assistants, list) else assistants,
+            "phone_numbers_count": len(phone_numbers) if isinstance(phone_numbers, list) else phone_numbers,
+            "note": "If counts are 0 or IDs don't match, you are using wrong org/api key or wrong IDs."
+        })
+    except Exception as e:
+        # This is where 401/403 will show up
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+
+@app.post("/vapi/call")
+async def vapi_call(
+    number: str = Body(..., embed=True),
+    name: str = Body("", embed=True),
+    business: str = Body("", embed=True),
+):
+    assistant_id = _env("VAPI_ASSISTANT_ID")
+    phone_number_id = _env("VAPI_PHONE_NUMBER_ID")
+    if not assistant_id or not phone_number_id:
+        return JSONResponse({"ok": False, "error": "Missing VAPI_ASSISTANT_ID or VAPI_PHONE_NUMBER_ID"}, status_code=400)
+
+    # normalize phone
+    e164 = number if number.strip().startswith("+") else to_e164(number)
+    if not e164:
+        return JSONResponse({"ok": False, "error": "Invalid phone. Provide E.164 like +16195551212 or a valid US number."}, status_code=400)
+
+    try:
+        res = await create_outbound_call(
+            customer_number_e164=e164,
+            assistant_id=assistant_id,
+            phone_number_id=phone_number_id,
+            assistant_overrides={
+                "variableValues": {
+                    "name": name or "there",
+                    "business": business or ""
+                }
+            },
+            metadata={"name": name, "business": business}
+        )
+        return JSONResponse({"ok": True, "vapi": res})
+    except Exception as e:
+        # IMPORTANT: bubble up exact Vapi failure body
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+
+Why this fixes your screenshot issue:
+	•	Instead of returning {message: "Failed to initiate call"}, it returns the full underlying Vapi error (401 Unauthorized, wrong ID, number check failure, etc.).
+
+Vapi supports listing assistants and phone numbers via /assistant and /phone-number endpoints in their API reference.  ￼
+
+⸻
+
+4) Test it immediately (no UI)
+
+A) Confirm you’re authenticated and IDs exist
+
+curl http://127.0.0.1:3000/vapi/diagnostics
+
+If your API key is wrong, you’ll see a clear VAPI_HTTP_401: ... error.
+
+B) Place a test call
+
+curl -X POST http://127.0.0.1:3000/vapi/call \
+  -H "Content-Type: application/json" \
+  -d '{"number":"+1YOURNUMBERHERE","name":"Gabe","business":"Test Business"}'
+
+If it fails, paste me the returned JSON and I can tell you exactly what’s wrong in one shot.
+
+⸻
+
+5) Replit Prompt to “fix calling + expose real errors” (copy/paste)
+
+You are debugging a FastAPI Replit app where the UI shows “Call failed 500: Failed to initiate call.” The backend is hiding the true Vapi error. Fix this so calls actually place through Vapi and errors are transparent.
+
+Requirements:
+1 Implement a Vapi client that calls POST https://api.vapi.ai/call with payload:
+{ assistantId, phoneNumberId, customer: { number: E.164 } }
+Use header Authorization: Bearer VAPI_API_KEY.
+2 Add GET /vapi/diagnostics that:
+	•	checks env vars VAPI_API_KEY, VAPI_ASSISTANT_ID, VAPI_PHONE_NUMBER_ID
+	•	calls GET /assistant and GET /phone-number on Vapi to verify API key works and resources exist
+	•	returns counts and current IDs
+3 Update POST /vapi/call so it:
+	•	normalizes numbers to E.164
+	•	calls Vapi create call
+	•	returns full Vapi response JSON on success
+	•	returns full Vapi error body on failure (no generic “Failed to initiate call”)
+4 Ensure the UI “Call Now” button hits POST /vapi/call (or /call_lead) and displays the exact error JSON.
+5 Provide curl commands to test /vapi/diagnostics and /vapi/call.
+
+⸻
+
+What I need from you
+
+Run GET /vapi/diagnostics and tell me what it returns (or screenshot it).
+That will immediately confirm whether it’s:
+	•	wrong API key (most common)
+	•	wrong assistantId / phoneNumberId
+	•	number not E.164 / numberE164Check enabled
+	•	account/phone number status issue
+
+Once I see that payload, we’ll fix it in minutes.

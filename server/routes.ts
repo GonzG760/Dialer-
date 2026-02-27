@@ -8,7 +8,7 @@ import type { EnrichResult, InsertDirectoryLead, InsertCrmLead } from "@shared/s
 import { parsePhoneNumber, isValidPhoneNumber } from "libphonenumber-js";
 import {
   makeCall, isDemoMode, startBatchRunner, pauseBatch, resumeBatch, stopBatch,
-  getBatchRunner, handleVapiWebhook, simulateDemoOutcome,
+  getBatchRunner, handleVapiWebhook, simulateDemoOutcome, getVapiDiagnostics,
 } from "./vapi";
 
 function normalizePhone(raw: string): { e164: string; valid: boolean } {
@@ -832,13 +832,16 @@ export async function registerRoutes(
       if (!lead) return res.status(404).json({ message: "Lead not found" });
       if (!lead.phone_e164) return res.status(400).json({ message: "No valid phone number" });
 
-      const isDnc = await storage.isDnc(lead.phone_e164);
+      const phoneToCall = lead.phone_e164.startsWith("+") ? lead.phone_e164 : normalizePhone(lead.phone_e164 || lead.phone_raw).e164;
+      if (!phoneToCall) return res.status(400).json({ message: "Invalid phone. Provide E.164 like +16195551212 or a valid US number." });
+
+      const isDnc = await storage.isDnc(phoneToCall);
       if (isDnc) return res.status(400).json({ message: "Phone is on DNC list" });
 
       await storage.updateCrmLead(lead_id, { lead_status: "calling" });
 
       const callResponse = await makeCall({
-        phoneNumber: lead.phone_e164,
+        phoneNumber: phoneToCall,
         metadata: { lead_id, batch_id, list_id: lead.list_id },
       });
 
@@ -879,7 +882,7 @@ export async function registerRoutes(
       return res.json({ call_id: callResponse.id, attempt_id: attempt.id, demo: isDemoMode() });
     } catch (err: any) {
       console.error("VAPI call error:", err);
-      return res.status(500).json({ message: "Failed to initiate call." });
+      return res.status(500).json({ message: err.message || "Failed to initiate call.", error_detail: err.message });
     }
   });
 
@@ -900,6 +903,15 @@ export async function registerRoutes(
       has_assistant_id: !!process.env.VAPI_ASSISTANT_ID,
       has_caller_id: !!process.env.OUTBOUND_CALLER_ID,
     });
+  });
+
+  app.get("/api/vapi/diagnostics", async (_req, res) => {
+    try {
+      const diag = await getVapiDiagnostics();
+      return res.status(diag.ok ? 200 : 400).json(diag);
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
   });
 
   // ==================== CAMPAIGNS ====================

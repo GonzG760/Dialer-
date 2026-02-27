@@ -49,7 +49,7 @@ export async function makeCall(request: VapiCallRequest): Promise<VapiCallRespon
     body.phoneNumberId = process.env.OUTBOUND_CALLER_ID;
   }
 
-  const res = await fetch(`${VAPI_BASE_URL}/call/phone`, {
+  const res = await fetch(`${VAPI_BASE_URL}/call`, {
     method: "POST",
     headers: {
       "Authorization": `Bearer ${apiKey}`,
@@ -58,17 +58,76 @@ export async function makeCall(request: VapiCallRequest): Promise<VapiCallRespon
     body: JSON.stringify(body),
   });
 
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`VAPI call failed (${res.status}): ${text}`);
+  let data: any;
+  try {
+    data = await res.json();
+  } catch {
+    data = { raw: await res.text() };
   }
 
-  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(`VAPI_HTTP_${res.status}: ${JSON.stringify(data)}`);
+  }
+
   return {
     id: data.id,
     status: data.status || "initiated",
     phoneNumber: request.phoneNumber,
   };
+}
+
+export async function vapiGet(path: string): Promise<any> {
+  const apiKey = process.env.VAPI_API_KEY;
+  if (!apiKey) throw new Error("VAPI_API_KEY not configured");
+
+  const res = await fetch(`${VAPI_BASE_URL}${path}`, {
+    headers: { "Authorization": `Bearer ${apiKey}` },
+  });
+
+  let data: any;
+  try {
+    data = await res.json();
+  } catch {
+    data = { raw: await res.text() };
+  }
+
+  if (!res.ok) {
+    throw new Error(`VAPI_HTTP_${res.status}: ${JSON.stringify(data)}`);
+  }
+  return data;
+}
+
+export async function getVapiDiagnostics(): Promise<{
+  ok: boolean;
+  missing_env?: string[];
+  assistantId?: string;
+  phoneNumberId?: string;
+  assistants_count?: number;
+  phone_numbers_count?: number;
+  error?: string;
+  note?: string;
+}> {
+  const envVars = ["VAPI_API_KEY", "VAPI_ASSISTANT_ID", "OUTBOUND_CALLER_ID"];
+  const missing = envVars.filter(k => !(process.env[k] || "").trim());
+
+  if (missing.length > 0) {
+    return { ok: false, missing_env: missing };
+  }
+
+  try {
+    const assistants = await vapiGet("/assistant");
+    const phoneNumbers = await vapiGet("/phone-number");
+    return {
+      ok: true,
+      assistantId: (process.env.VAPI_ASSISTANT_ID || "").trim(),
+      phoneNumberId: (process.env.OUTBOUND_CALLER_ID || "").trim(),
+      assistants_count: Array.isArray(assistants) ? assistants.length : 0,
+      phone_numbers_count: Array.isArray(phoneNumbers) ? phoneNumbers.length : 0,
+      note: "If counts are 0 or IDs don't match, check your org/api key.",
+    };
+  } catch (err: any) {
+    return { ok: false, error: err.message };
+  }
 }
 
 export function mapVapiOutcome(vapiStatus: string): string {
