@@ -240,10 +240,14 @@ export default function ListsPage() {
           ))}
         </div>
 
-        <div className="mt-6 text-center">
+        <div className="mt-6 flex items-center justify-center gap-3">
           <Button variant="outline" size="sm" onClick={() => setLocation("/")} className="rounded-lg text-xs" data-testid="link-enricher">
             <Sparkles className="w-3.5 h-3.5 mr-1.5" />
             Lead Enricher
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => setLocation("/analytics")} className="rounded-lg text-xs" data-testid="link-analytics">
+            <Settings className="w-3.5 h-3.5 mr-1.5" />
+            Analytics
           </Button>
         </div>
       </div>

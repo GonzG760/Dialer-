@@ -1,4 +1,4 @@
-import { useState, useEffect, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
@@ -9,6 +9,14 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import {
   Sheet,
   SheetContent,
@@ -18,7 +26,7 @@ import {
 import {
   ChevronLeft, Search, Phone, PhoneOff, Users, CheckCircle2,
   MessageSquare, Download, Loader2, XCircle, Clock, Zap,
-  StickyNote, PhoneCall, Ban, ArrowRight, Filter,
+  StickyNote, PhoneCall, Ban, Calendar, User, Star,
 } from "lucide-react";
 import type { CrmLead, ScrapeList } from "@shared/schema";
 
@@ -27,15 +35,20 @@ type ListWithCount = ScrapeList & { lead_count: number };
 const STATUS_CONFIG: Record<string, { label: string; color: string; icon: any }> = {
   new: { label: "New", color: "bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400", icon: Zap },
   queued: { label: "Queued", color: "bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400", icon: Clock },
+  dialing: { label: "Dialing", color: "bg-orange-100 text-orange-700 dark:bg-orange-900/30 dark:text-orange-400", icon: PhoneCall },
   calling: { label: "Calling", color: "bg-orange-100 text-orange-700 dark:bg-orange-900/30 dark:text-orange-400", icon: PhoneCall },
   connected: { label: "Connected", color: "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400", icon: CheckCircle2 },
   no_answer: { label: "No Answer", color: "bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-400", icon: PhoneOff },
+  left_voicemail: { label: "Left VM", color: "bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400", icon: MessageSquare },
   voicemail: { label: "Voicemail", color: "bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-400", icon: MessageSquare },
   busy: { label: "Busy", color: "bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400", icon: Phone },
   failed: { label: "Failed", color: "bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400", icon: XCircle },
   callback: { label: "Callback", color: "bg-cyan-100 text-cyan-700 dark:bg-cyan-900/30 dark:text-cyan-400", icon: Clock },
+  follow_up: { label: "Follow Up", color: "bg-teal-100 text-teal-700 dark:bg-teal-900/30 dark:text-teal-400", icon: Calendar },
+  booked_meeting: { label: "Meeting", color: "bg-green-100 text-green-800 dark:bg-green-900/30 dark:text-green-400", icon: Star },
   not_interested: { label: "Not Interested", color: "bg-gray-100 text-gray-500 dark:bg-gray-800 dark:text-gray-500", icon: Ban },
   do_not_call: { label: "DNC", color: "bg-red-200 text-red-800 dark:bg-red-900/40 dark:text-red-400", icon: Ban },
+  disqualified: { label: "Disqualified", color: "bg-gray-200 text-gray-600 dark:bg-gray-700 dark:text-gray-400", icon: XCircle },
   wrong_number: { label: "Wrong #", color: "bg-orange-100 text-orange-700 dark:bg-orange-900/30 dark:text-orange-400", icon: XCircle },
   invalid_phone: { label: "Invalid", color: "bg-gray-100 text-gray-400 dark:bg-gray-800 dark:text-gray-500", icon: XCircle },
 };
@@ -45,9 +58,25 @@ const FILTER_CHIPS = [
   { key: "callable", label: "Callable" },
   { key: "new", label: "New" },
   { key: "connected", label: "Connected" },
+  { key: "booked_meeting", label: "Meeting" },
+  { key: "follow_up", label: "Follow Up" },
   { key: "callback", label: "Callback" },
   { key: "do_not_call", label: "DNC" },
   { key: "invalid_phone", label: "Invalid" },
+];
+
+const STATUS_UPDATE_OPTIONS = [
+  { value: "new", label: "New" },
+  { value: "queued", label: "Queued" },
+  { value: "connected", label: "Connected" },
+  { value: "no_answer", label: "No Answer" },
+  { value: "left_voicemail", label: "Left Voicemail" },
+  { value: "follow_up", label: "Follow Up" },
+  { value: "booked_meeting", label: "Booked Meeting" },
+  { value: "callback", label: "Callback" },
+  { value: "not_interested", label: "Not Interested" },
+  { value: "disqualified", label: "Disqualified" },
+  { value: "do_not_call", label: "Do Not Call" },
 ];
 
 function StatusBadge({ status }: { status: string }) {
@@ -55,6 +84,20 @@ function StatusBadge({ status }: { status: string }) {
   return (
     <Badge variant="outline" className={`text-[10px] px-1.5 py-0 ${config.color}`}>
       {config.label}
+    </Badge>
+  );
+}
+
+function EnrichBadge({ status }: { status: string }) {
+  if (!status || status === "none") return null;
+  const colors: Record<string, string> = {
+    partial: "bg-yellow-100 text-yellow-700 dark:bg-yellow-900/30 dark:text-yellow-400",
+    enriched: "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400",
+    failed: "bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400",
+  };
+  return (
+    <Badge variant="outline" className={`text-[10px] px-1 py-0 ${colors[status] || ""}`}>
+      {status}
     </Badge>
   );
 }
@@ -69,6 +112,9 @@ export default function CrmLeadsPage() {
   const [statusFilter, setStatusFilter] = useState("all");
   const [selectedLead, setSelectedLead] = useState<CrmLead | null>(null);
   const [noteText, setNoteText] = useState("");
+  const [ownerText, setOwnerText] = useState("");
+  const [statusUpdate, setStatusUpdate] = useState("");
+  const [followUpDate, setFollowUpDate] = useState("");
   const [sheetOpen, setSheetOpen] = useState(false);
 
   const listQuery = useQuery<ListWithCount>({
@@ -136,12 +182,23 @@ export default function CrmLeadsPage() {
   const openLead = (lead: CrmLead) => {
     setSelectedLead(lead);
     setNoteText(lead.notes || "");
+    setOwnerText(lead.owner || "");
+    setStatusUpdate(lead.lead_status || "new");
+    setFollowUpDate(lead.next_followup_at ? new Date(lead.next_followup_at).toISOString().slice(0, 16) : "");
     setSheetOpen(true);
   };
 
-  const saveNote = () => {
+  const saveChanges = () => {
     if (!selectedLead) return;
-    updateMutation.mutate({ id: selectedLead.id, data: { notes: noteText } });
+    const data: any = { notes: noteText };
+    if (ownerText !== (selectedLead.owner || "")) data.owner = ownerText || null;
+    if (statusUpdate && statusUpdate !== selectedLead.lead_status) data.lead_status = statusUpdate;
+    if (followUpDate) {
+      data.next_followup_at = new Date(followUpDate).toISOString();
+    } else if (selectedLead.next_followup_at && !followUpDate) {
+      data.next_followup_at = null;
+    }
+    updateMutation.mutate({ id: selectedLead.id, data });
   };
 
   const list = listQuery.data;
@@ -256,12 +313,20 @@ export default function CrmLeadsPage() {
             >
               <div className="flex-1 min-w-0">
                 <p className="font-medium text-sm truncate">{lead.business_name || "Unknown"}</p>
-                <p className="text-xs text-muted-foreground font-mono">{lead.phone_e164 || lead.phone_raw || "No phone"}</p>
+                <div className="flex items-center gap-2">
+                  <p className="text-xs text-muted-foreground font-mono">{lead.phone_e164 || lead.phone_raw || "No phone"}</p>
+                  {lead.owner && (
+                    <span className="text-[10px] text-muted-foreground flex items-center gap-0.5">
+                      <User className="w-2.5 h-2.5" />{lead.owner}
+                    </span>
+                  )}
+                </div>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex items-center gap-1.5 shrink-0">
                 {lead.call_attempts! > 0 && (
                   <span className="text-[10px] text-muted-foreground">{lead.call_attempts}x</span>
                 )}
+                <EnrichBadge status={lead.enrichment_status || ""} />
                 <StatusBadge status={lead.lead_status || "new"} />
               </div>
             </div>
@@ -269,7 +334,7 @@ export default function CrmLeadsPage() {
         </div>
 
         <Sheet open={sheetOpen} onOpenChange={setSheetOpen}>
-          <SheetContent side="bottom" className="rounded-t-2xl max-h-[85vh]">
+          <SheetContent side="bottom" className="rounded-t-2xl max-h-[85vh] overflow-y-auto">
             {selectedLead && (
               <div className="pb-6">
                 <SheetHeader className="mb-4">
@@ -283,9 +348,18 @@ export default function CrmLeadsPage() {
                     <Phone className="w-4 h-4 text-muted-foreground" />
                     <span className="font-mono">{selectedLead.phone_e164 || selectedLead.phone_raw || "—"}</span>
                     <StatusBadge status={selectedLead.lead_status || "new"} />
+                    <EnrichBadge status={selectedLead.enrichment_status || ""} />
                   </div>
+                  {selectedLead.phone_secondary && (
+                    <p className="text-xs text-muted-foreground">Alt: {selectedLead.phone_secondary}</p>
+                  )}
                   {selectedLead.address && (
-                    <p className="text-xs text-muted-foreground">{selectedLead.address}</p>
+                    <p className="text-xs text-muted-foreground">
+                      {selectedLead.address}
+                      {selectedLead.city && `, ${selectedLead.city}`}
+                      {selectedLead.state && `, ${selectedLead.state}`}
+                      {selectedLead.zip && ` ${selectedLead.zip}`}
+                    </p>
                   )}
                   {selectedLead.category && (
                     <p className="text-xs text-muted-foreground">Category: {selectedLead.category}</p>
@@ -299,6 +373,9 @@ export default function CrmLeadsPage() {
                     <span>Attempts: {selectedLead.call_attempts}</span>
                     {selectedLead.last_call_at && (
                       <span>Last: {new Date(selectedLead.last_call_at).toLocaleDateString()}</span>
+                    )}
+                    {selectedLead.next_followup_at && (
+                      <span>Follow-up: {new Date(selectedLead.next_followup_at).toLocaleDateString()}</span>
                     )}
                   </div>
                 </div>
@@ -331,8 +408,46 @@ export default function CrmLeadsPage() {
                   </Button>
                 </div>
 
+                <div className="space-y-3 mb-4">
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <Label className="text-xs">Status</Label>
+                      <Select value={statusUpdate} onValueChange={setStatusUpdate}>
+                        <SelectTrigger className="rounded-lg h-9" data-testid="select-status">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          {STATUS_UPDATE_OPTIONS.map(opt => (
+                            <SelectItem key={opt.value} value={opt.value}>{opt.label}</SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div>
+                      <Label className="text-xs">Owner</Label>
+                      <Input
+                        value={ownerText}
+                        onChange={e => setOwnerText(e.target.value)}
+                        placeholder="Assign to..."
+                        className="rounded-lg h-9"
+                        data-testid="input-owner"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <Label className="text-xs">Follow-up Date</Label>
+                    <Input
+                      type="datetime-local"
+                      value={followUpDate}
+                      onChange={e => setFollowUpDate(e.target.value)}
+                      className="rounded-lg h-9"
+                      data-testid="input-followup"
+                    />
+                  </div>
+                </div>
+
                 <div className="space-y-2">
-                  <p className="text-xs font-medium text-muted-foreground">Notes</p>
+                  <Label className="text-xs">Notes</Label>
                   <Textarea
                     value={noteText}
                     onChange={e => setNoteText(e.target.value)}
@@ -344,13 +459,17 @@ export default function CrmLeadsPage() {
                   <Button
                     variant="outline"
                     size="sm"
-                    className="rounded-lg"
-                    onClick={saveNote}
+                    className="rounded-lg w-full"
+                    onClick={saveChanges}
                     disabled={updateMutation.isPending}
-                    data-testid="button-save-note"
+                    data-testid="button-save-changes"
                   >
-                    <StickyNote className="w-3.5 h-3.5 mr-1.5" />
-                    Save Note
+                    {updateMutation.isPending ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin mr-1.5" />
+                    ) : (
+                      <StickyNote className="w-3.5 h-3.5 mr-1.5" />
+                    )}
+                    Save Changes
                   </Button>
                 </div>
               </div>

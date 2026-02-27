@@ -18,6 +18,7 @@ export interface VapiCallResponse {
 const DEMO_OUTCOMES = [
   "connected", "no_answer", "voicemail", "busy", "connected",
   "no_answer", "voicemail", "connected", "callback",
+  "left_voicemail", "follow_up", "booked_meeting",
 ];
 
 export function isDemoMode(): boolean {
@@ -76,6 +77,7 @@ export function mapVapiOutcome(vapiStatus: string): string {
     "ended": "connected",
     "connected": "connected",
     "voicemail": "voicemail",
+    "left_voicemail": "left_voicemail",
     "no-answer": "no_answer",
     "no_answer": "no_answer",
     "busy": "busy",
@@ -85,9 +87,14 @@ export function mapVapiOutcome(vapiStatus: string): string {
     "user_requested_dnc": "do_not_call",
     "wrong_number": "wrong_number",
     "not_interested": "not_interested",
+    "disqualified": "disqualified",
     "callback_requested": "callback",
     "bad_time": "callback",
     "customer-busy": "busy",
+    "follow_up": "follow_up",
+    "booked_meeting": "booked_meeting",
+    "meeting_booked": "booked_meeting",
+    "interested": "follow_up",
   };
   return mapping[vapiStatus] || "failed";
 }
@@ -98,8 +105,11 @@ export function simulateDemoOutcome(): { status: string; transcript: string; dur
     connected: "Hi, I'm calling about your business services. The owner expressed interest in learning more.",
     no_answer: "No answer after multiple rings.",
     voicemail: "Left a voicemail with the business.",
+    left_voicemail: "Left a detailed voicemail regarding our services.",
     busy: "Line was busy.",
     callback: "Spoke with receptionist, owner requested a callback.",
+    follow_up: "Owner is interested but wants to follow up next week.",
+    booked_meeting: "Meeting booked for next Tuesday at 2pm.",
   };
   return {
     status: outcome,

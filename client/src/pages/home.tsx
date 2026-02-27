@@ -588,10 +588,16 @@ export default function Home() {
           <p className="text-muted-foreground text-sm max-w-lg mx-auto mb-3" data-testid="text-subtitle">
             Paste URLs to extract business name, industry, phone, emails, socials, and address. All leads are saved automatically.
           </p>
-          <a href="/lists" className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-primary/10 text-primary text-sm font-medium hover:bg-primary/20 transition-colors" data-testid="link-crm">
-            <Phone className="w-4 h-4" />
-            CRM &amp; Dialer
-          </a>
+          <div className="flex items-center justify-center gap-3">
+            <a href="/lists" className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-primary/10 text-primary text-sm font-medium hover:bg-primary/20 transition-colors" data-testid="link-crm">
+              <Phone className="w-4 h-4" />
+              CRM &amp; Dialer
+            </a>
+            <a href="/analytics" className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 text-sm font-medium hover:bg-emerald-500/20 transition-colors" data-testid="link-analytics">
+              <Zap className="w-4 h-4" />
+              Analytics
+            </a>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-8">

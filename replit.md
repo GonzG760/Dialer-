@@ -1,6 +1,6 @@
 # Lead Enricher + CRM Dialer
 
-A full-stack lead enrichment tool with CRM and VAPI dialer integration. Features single/bulk URL enrichment, directory page scraping with pagination, named lists, phone normalization, DNC enforcement, batch dialing with pause/resume, and mobile-first UI.
+A full-stack lead enrichment tool with CRM and VAPI dialer integration. Features single/bulk URL enrichment, directory page scraping with pagination, named lists, SHA256 fingerprint-based deduplication, MVL (Minimum Viable Lead) gating, enrichment status tracking, owner assignment, follow-up scheduling, Gong-style call logs with analysis JSON, analytics dashboard, batch dialing with pause/resume, DNC enforcement, and mobile-first UI.
 
 ## Architecture
 
@@ -11,18 +11,19 @@ A full-stack lead enrichment tool with CRM and VAPI dialer integration. Features
 
 ## Key Files
 
-- `shared/schema.ts` - DB schema (leads, directory_leads, scrape_lists, crm_leads, call_batches, call_attempts, dnc_list) + shared types
+- `shared/schema.ts` - DB schema (leads, directory_leads, scrape_lists, crm_leads, call_batches, call_attempts, dnc_list) + shared types + AnalyticsData interface
 - `server/db.ts` - PostgreSQL connection via pg + drizzle
 - `server/scraper.ts` - Single/bulk website enrichment (cheerio, libphonenumber-js)
 - `server/scraper-directory.ts` - Directory page scraping with pagination
-- `server/routes.ts` - All API endpoints (enrichment + CRM + VAPI + batches)
-- `server/storage.ts` - Database CRUD for all tables
+- `server/routes.ts` - All API endpoints (enrichment + CRM + VAPI + batches + ingest + queue + analytics + call logs)
+- `server/storage.ts` - Database CRUD with SHA256 fingerprint dedup, enrichment auto-computation, queue, analytics
 - `server/vapi.ts` - VAPI client wrapper, batch runner, webhook handler, demo mode
-- `client/src/App.tsx` - Routes: /, /lists, /lists/:id/leads, /lists/:id/batch
+- `client/src/App.tsx` - Routes: /, /lists, /lists/:id/leads, /lists/:id/batch, /analytics
 - `client/src/pages/home.tsx` - Original enricher (single/bulk/directory tabs)
 - `client/src/pages/lists.tsx` - CRM Lists page (create, scrape, manage)
-- `client/src/pages/crm-leads.tsx` - Leads within a list (search, filter, call, DNC, notes)
+- `client/src/pages/crm-leads.tsx` - Leads within a list (search, filter, call, DNC, notes, status update, owner, follow-up)
 - `client/src/pages/batch.tsx` - Dial batch setup + live progress + pause/resume/stop
+- `client/src/pages/analytics.tsx` - Pipeline analytics dashboard (connect rate, meeting rate, breakdown)
 
 ## Database Schema
 
@@ -30,23 +31,23 @@ A full-stack lead enrichment tool with CRM and VAPI dialer integration. Features
 - `leads` - Single/bulk enrichment results
 - `directory_leads` - Raw directory scrape results
 
-### CRM tables (new)
-- `scrape_lists` - Named lists (id, name, source_url, pages_planned, pages_scraped, scrape_limit, status, timestamps)
-- `crm_leads` - CRM leads with E.164 phones (id, list_id, business_name, phone_e164, phone_raw, listing_url, website, address, city, state, category, tags, lead_status, last_call_at, call_attempts, notes, timestamps). Unique on (phone_e164, list_id)
+### CRM tables
+- `scrape_lists` - Named lists (id, name, source, source_url, pages_planned, pages_scraped, scrape_limit, status, timestamps)
+- `crm_leads` - CRM leads with E.164 phones, fingerprint dedup, enrichment tracking (id, list_id, business_name, phone_e164, phone_raw, phone_secondary, listing_url, website, address, city, state, zip, category, tags, raw_source_url, raw_source_payload, fingerprint, enrichment_status, lead_status, owner, last_call_at, call_attempts, next_followup_at, notes, timestamps). Unique on (phone_e164, list_id)
 - `call_batches` - Dial batches (id, list_id, name, status, batch_size, concurrency, cooldown_hours, total_leads, attempted, connected, timestamps)
-- `call_attempts` - Individual call records (id, batch_id, lead_id, vapi_call_id, status, timestamps, outcome_code, transcript, recording_url, metadata)
+- `call_attempts` - Individual call records (id, batch_id, lead_id, vapi_call_id, provider, status, disposition, started_at, ended_at, duration_sec, outcome_code, transcript, recording_url, notes, analysis_json, metadata)
 - `dnc_list` - Do Not Call registry (id, phone_e164 unique, reason, source, timestamp)
 
 ## API Endpoints
 
-### Website Enrichment (existing)
+### Website Enrichment
 - `POST /api/enrich` - Enrich a single URL
 - `POST /api/enrich/bulk` - Bulk enrich
 - `GET /api/leads` - List enrichment leads
 - `DELETE /api/leads/:id`
 - `GET /api/export/csv` / `GET /api/export/json`
 
-### Directory Scraping (existing)
+### Directory Scraping
 - `POST /api/scrape_directory` - Scrape directory
 - `POST /api/scrape_directory/test` - Test scrape (1 page, no save)
 - `GET /api/directory_leads` - List directory leads
@@ -64,9 +65,19 @@ A full-stack lead enrichment tool with CRM and VAPI dialer integration. Features
 ### CRM Leads
 - `GET /api/lists/:id/leads?q=&status=&limit=&offset=` - List leads with filtering
 - `GET /api/lists/:id/stats` - Lead status stats
-- `PATCH /api/crm-leads/:id` - Update lead (status, notes, tags)
+- `PATCH /api/crm-leads/:id` - Update lead (status, notes, tags, owner, next_followup_at)
+- `POST /api/crm-leads/:id/status` - Update dial status with notes
 - `POST /api/crm-leads/:id/dnc` - Mark as DNC
-- `POST /api/lists/:id/export.csv` - Export list as CSV
+- `GET /api/crm-leads/:id/calls` - Call history for a lead
+- `GET /api/lists/:id/export.csv` - Export list as CSV
+
+### Ingest / Queue / Analytics (Blueprint endpoints)
+- `POST /api/ingest` - Batch import leads with MVL gating (requires business_name + phone). Auto-creates list if list_name provided.
+- `GET /api/queue?limit=&owner=` - Dial queue (new/queued leads, filterable by owner)
+- `GET /api/analytics` - Pipeline analytics (connect_rate, meeting_rate, booked_meeting, follow_up, dnc counts)
+
+### Call Logs (Gong-style)
+- `POST /api/calls` - Create call log (disposition, notes, analysis_json, duration_sec, provider)
 
 ### Call Batches
 - `POST /api/batches` - Create batch
@@ -86,15 +97,33 @@ A full-stack lead enrichment tool with CRM and VAPI dialer integration. Features
 - `GET /api/dnc` - List DNC entries
 - `DELETE /api/dnc/:phone` - Remove from DNC
 
+## Blueprint Alignment
+
+### Fingerprint Deduplication
+- SHA256 of `normalized(phone)|normalized(business_name)` → fingerprint field on crm_leads
+- Dedup is per-list: same lead can exist in different lists
+- Falls back to phone_e164 + list_id, then listing_url, then business_name for phoneless leads
+
+### Enrichment Status
+- Auto-computed on upsert: none (no enrichment data), partial (1-2 fields), enriched (3+ fields), failed
+- Fields checked: website, address, city, state, category
+
+### MVL (Minimum Viable Lead) Gating
+- POST /api/ingest requires `business_name` + `phone_primary` (with valid phone)
+- Skips leads missing MVL fields
+
+### Lead Statuses
+new → queued → dialing → calling → (connected | no_answer | left_voicemail | voicemail | busy | failed | callback | follow_up | booked_meeting | not_interested | do_not_call | disqualified | wrong_number | invalid_phone)
+
+### Callable Statuses
+new, queued, no_answer, voicemail, left_voicemail, busy, failed, callback, follow_up
+
 ## VAPI Integration
 
-- If VAPI_API_KEY is not set, runs in **Demo Mode** (simulated calls with random outcomes)
+- If VAPI_API_KEY is not set, runs in **Demo Mode** (simulated calls with random outcomes including follow_up, booked_meeting, left_voicemail)
 - Supports: VAPI_API_KEY, VAPI_ASSISTANT_ID, OUTBOUND_CALLER_ID, VAPI_BASE_URL
-- Webhook maps VAPI outcomes to lead statuses automatically
+- Webhook maps VAPI outcomes to lead statuses automatically (including follow_up, booked_meeting, left_voicemail, disqualified)
 - Batch runner manages concurrency, cooldown, DNC exclusion
-
-## Lead Status Flow
-new → queued → calling → (connected | no_answer | voicemail | busy | failed | callback | not_interested | do_not_call | wrong_number)
 
 ## Dependencies
 

@@ -7,9 +7,36 @@ import {
   type CallBatch, type InsertCallBatch,
   type CallAttempt, type InsertCallAttempt,
   type DncEntry, type InsertDnc,
+  type AnalyticsData,
 } from "@shared/schema";
 import { db } from "./db";
 import { desc, eq, ilike, or, sql, and, inArray, not, isNull, lte, gt } from "drizzle-orm";
+import crypto from "crypto";
+
+function normalizeBusinessName(name: string): string {
+  return (name || "").trim().toLowerCase().replace(/[^a-z0-9\s]/g, "").replace(/\s+/g, " ").trim();
+}
+
+function normalizePhoneDigits(phone: string): string {
+  const digits = (phone || "").replace(/\D/g, "");
+  if (digits.length === 11 && digits.startsWith("1")) return digits;
+  if (digits.length === 10) return "1" + digits;
+  return digits;
+}
+
+export function makeFingerprint(businessName: string, phone: string): string {
+  const bn = normalizeBusinessName(businessName);
+  const ph = normalizePhoneDigits(phone);
+  const raw = `${ph}|${bn}`;
+  return crypto.createHash("sha256").update(raw).digest("hex");
+}
+
+function computeEnrichmentStatus(data: Partial<CrmLead>): string {
+  const hasAny = !!(data.website || data.address || data.category || data.city || data.state || data.zip);
+  if (!hasAny) return "none";
+  const hasMany = [data.website, data.address, data.city, data.state, data.category].filter(Boolean).length >= 3;
+  return hasMany ? "enriched" : "partial";
+}
 
 export interface IStorage {
   upsertLead(data: InsertLead): Promise<Lead>;
@@ -38,6 +65,8 @@ export interface IStorage {
   updateCrmLead(id: number, data: Partial<CrmLead>): Promise<CrmLead>;
   getCrmLeadStats(listId: number): Promise<Record<string, number>>;
   getEligibleLeads(listId: number, cooldownHours: number, batchSize: number, maxAttempts?: number): Promise<CrmLead[]>;
+  getQueue(limit: number, owner?: string): Promise<CrmLead[]>;
+  getAnalytics(): Promise<AnalyticsData>;
 
   createBatch(data: InsertCallBatch): Promise<CallBatch>;
   getBatch(id: number): Promise<CallBatch | undefined>;
@@ -47,6 +76,7 @@ export interface IStorage {
   createCallAttempt(data: InsertCallAttempt): Promise<CallAttempt>;
   updateCallAttempt(id: number, data: Partial<CallAttempt>): Promise<CallAttempt>;
   getCallAttemptsByBatch(batchId: number): Promise<CallAttempt[]>;
+  getCallAttemptsByLead(leadId: number): Promise<CallAttempt[]>;
   getCallAttemptByVapiId(vapiCallId: string): Promise<CallAttempt | undefined>;
 
   addDnc(data: InsertDnc): Promise<DncEntry>;
@@ -212,6 +242,7 @@ export class DatabaseStorage implements IStorage {
   async createList(data: InsertScrapeList): Promise<ScrapeList> {
     const [inserted] = await db.insert(scrapeLists).values({
       ...data,
+      source: data.source || "directory",
       status: "draft",
       pages_scraped: 0,
     }).returning();
@@ -249,12 +280,22 @@ export class DatabaseStorage implements IStorage {
 
   async upsertCrmLead(data: InsertCrmLead): Promise<CrmLead> {
     const phone = (data.phone_e164 || "").trim();
+    const bn = (data.business_name || "").trim();
     let existing: CrmLead[] = [];
 
-    if (phone && data.list_id) {
+    if (phone && bn && data.list_id) {
+      const fp = makeFingerprint(bn, phone);
       existing = await db.select().from(crmLeads)
-        .where(and(eq(crmLeads.phone_e164, phone), eq(crmLeads.list_id, data.list_id)))
+        .where(and(eq(crmLeads.fingerprint, fp), eq(crmLeads.list_id, data.list_id)))
         .limit(1);
+
+      if (existing.length === 0) {
+        existing = await db.select().from(crmLeads)
+          .where(and(eq(crmLeads.phone_e164, phone), eq(crmLeads.list_id, data.list_id)))
+          .limit(1);
+      }
+
+      data.fingerprint = fp;
     } else if (!phone && data.list_id && data.listing_url) {
       existing = await db.select().from(crmLeads)
         .where(and(
@@ -262,33 +303,49 @@ export class DatabaseStorage implements IStorage {
           eq(crmLeads.list_id, data.list_id),
         ))
         .limit(1);
-    } else if (!phone && data.list_id && data.business_name) {
+    } else if (!phone && data.list_id && bn) {
       existing = await db.select().from(crmLeads)
         .where(and(
-          eq(crmLeads.business_name, data.business_name),
+          eq(crmLeads.business_name, bn),
           eq(crmLeads.list_id, data.list_id),
         ))
         .limit(1);
     }
 
     if (existing.length > 0) {
+      const mergeData: Partial<CrmLead> = {
+        business_name: bn || existing[0].business_name,
+        address: data.address || existing[0].address,
+        website: data.website || existing[0].website,
+        category: data.category || existing[0].category,
+        listing_url: data.listing_url || existing[0].listing_url,
+        phone_e164: phone || existing[0].phone_e164,
+        phone_raw: data.phone_raw || existing[0].phone_raw,
+        phone_secondary: data.phone_secondary || existing[0].phone_secondary,
+        city: data.city || existing[0].city,
+        state: data.state || existing[0].state,
+        zip: data.zip || existing[0].zip,
+        raw_source_url: data.raw_source_url || existing[0].raw_source_url,
+        raw_source_payload: data.raw_source_payload || existing[0].raw_source_payload,
+        fingerprint: data.fingerprint || existing[0].fingerprint,
+        owner: data.owner || existing[0].owner,
+        updated_at: new Date(),
+      };
+      mergeData.enrichment_status = computeEnrichmentStatus(mergeData as CrmLead);
+
       const [updated] = await db.update(crmLeads)
-        .set({
-          business_name: data.business_name || existing[0].business_name,
-          address: data.address || existing[0].address,
-          website: data.website || existing[0].website,
-          category: data.category || existing[0].category,
-          listing_url: data.listing_url || existing[0].listing_url,
-          phone_e164: phone || existing[0].phone_e164,
-          phone_raw: data.phone_raw || existing[0].phone_raw,
-          updated_at: new Date(),
-        })
+        .set(mergeData)
         .where(eq(crmLeads.id, existing[0].id))
         .returning();
       return updated;
     }
 
-    const [inserted] = await db.insert(crmLeads).values(data).returning();
+    const enrichStatus = computeEnrichmentStatus(data as any);
+    const [inserted] = await db.insert(crmLeads).values({
+      ...data,
+      fingerprint: data.fingerprint || null,
+      enrichment_status: enrichStatus,
+    }).returning();
     return inserted;
   }
 
@@ -319,9 +376,8 @@ export class DatabaseStorage implements IStorage {
     if (status && status !== "all") {
       if (status === "callable") {
         conditions.push(
-          inArray(crmLeads.lead_status, ["new", "no_answer", "voicemail", "busy", "failed", "callback"])
+          inArray(crmLeads.lead_status, ["new", "queued", "no_answer", "voicemail", "left_voicemail", "busy", "failed", "callback", "follow_up"])
         );
-        conditions.push(not(eq(crmLeads.lead_status, "invalid_phone")));
       } else {
         conditions.push(eq(crmLeads.lead_status, status));
       }
@@ -363,7 +419,7 @@ export class DatabaseStorage implements IStorage {
       .where(and(eq(crmLeads.list_id, listId), eq(crmLeads.lead_status, "do_not_call")));
     stats.dnc = Number(dncCount[0]?.count || 0);
 
-    const callableStatuses = ["new", "no_answer", "voicemail", "busy", "failed", "callback"];
+    const callableStatuses = ["new", "queued", "no_answer", "voicemail", "left_voicemail", "busy", "failed", "callback", "follow_up"];
     const callableCount = await db.select({ count: sql<number>`count(*)` })
       .from(crmLeads)
       .where(and(
@@ -377,7 +433,7 @@ export class DatabaseStorage implements IStorage {
 
   async getEligibleLeads(listId: number, cooldownHours: number, batchSize: number, maxAttempts = 3): Promise<CrmLead[]> {
     const cooldownCutoff = new Date(Date.now() - cooldownHours * 60 * 60 * 1000);
-    const callableStatuses = ["new", "no_answer", "voicemail", "busy", "failed", "callback"];
+    const callableStatuses = ["new", "queued", "no_answer", "voicemail", "left_voicemail", "busy", "failed", "callback", "follow_up"];
 
     const dncPhones = await db.select({ phone: dncList.phone_e164 }).from(dncList);
     const dncSet = new Set(dncPhones.map(d => d.phone));
@@ -386,12 +442,11 @@ export class DatabaseStorage implements IStorage {
       .where(and(
         eq(crmLeads.list_id, listId),
         inArray(crmLeads.lead_status, callableStatuses),
-        not(eq(crmLeads.lead_status, "invalid_phone")),
         sql`${crmLeads.call_attempts} < ${maxAttempts}`,
         sql`(${crmLeads.last_call_at} IS NULL OR ${crmLeads.last_call_at} < ${cooldownCutoff})`,
       ))
       .orderBy(
-        sql`CASE WHEN ${crmLeads.lead_status} = 'callback' THEN 0 WHEN ${crmLeads.lead_status} = 'new' THEN 1 ELSE 2 END`,
+        sql`CASE WHEN ${crmLeads.lead_status} = 'callback' THEN 0 WHEN ${crmLeads.lead_status} = 'follow_up' THEN 1 WHEN ${crmLeads.lead_status} = 'new' THEN 2 ELSE 3 END`,
         crmLeads.created_at
       )
       .limit(batchSize * 2);
@@ -399,6 +454,55 @@ export class DatabaseStorage implements IStorage {
     return candidates
       .filter(c => c.phone_e164 && !dncSet.has(c.phone_e164))
       .slice(0, batchSize);
+  }
+
+  async getQueue(limit: number, owner?: string): Promise<CrmLead[]> {
+    const conditions = [
+      inArray(crmLeads.lead_status, ["new", "queued"]),
+    ];
+    if (owner) {
+      conditions.push(eq(crmLeads.owner, owner));
+    }
+    return db.select().from(crmLeads)
+      .where(and(...conditions))
+      .orderBy(crmLeads.created_at)
+      .limit(limit);
+  }
+
+  async getAnalytics(): Promise<AnalyticsData> {
+    const totalLists = await db.select({ count: sql<number>`count(*)` }).from(scrapeLists);
+    const totalLeads = await db.select({ count: sql<number>`count(*)` }).from(crmLeads);
+    const mvlReady = await db.select({ count: sql<number>`count(*)` }).from(crmLeads)
+      .where(sql`${crmLeads.phone_e164} IS NOT NULL AND ${crmLeads.phone_e164} != ''`);
+    const queued = await db.select({ count: sql<number>`count(*)` }).from(crmLeads)
+      .where(eq(crmLeads.lead_status, "queued"));
+    const connected = await db.select({ count: sql<number>`count(*)` }).from(crmLeads)
+      .where(eq(crmLeads.lead_status, "connected"));
+    const bookedMeeting = await db.select({ count: sql<number>`count(*)` }).from(crmLeads)
+      .where(eq(crmLeads.lead_status, "booked_meeting"));
+    const dnc = await db.select({ count: sql<number>`count(*)` }).from(crmLeads)
+      .where(eq(crmLeads.lead_status, "do_not_call"));
+    const followUp = await db.select({ count: sql<number>`count(*)` }).from(crmLeads)
+      .where(eq(crmLeads.lead_status, "follow_up"));
+    const attempted = await db.select({ count: sql<number>`count(*)` }).from(crmLeads)
+      .where(sql`${crmLeads.call_attempts} > 0`);
+
+    const attemptedCount = Number(attempted[0]?.count || 0);
+    const connectedCount = Number(connected[0]?.count || 0);
+    const bookedCount = Number(bookedMeeting[0]?.count || 0);
+
+    return {
+      total_lists: Number(totalLists[0]?.count || 0),
+      total_leads: Number(totalLeads[0]?.count || 0),
+      leads_mvl_ready: Number(mvlReady[0]?.count || 0),
+      queued: Number(queued[0]?.count || 0),
+      connected: connectedCount,
+      booked_meeting: bookedCount,
+      dnc: Number(dnc[0]?.count || 0),
+      follow_up: Number(followUp[0]?.count || 0),
+      connect_rate: attemptedCount > 0 ? parseFloat((connectedCount / attemptedCount).toFixed(4)) : 0,
+      meeting_rate: attemptedCount > 0 ? parseFloat((bookedCount / attemptedCount).toFixed(4)) : 0,
+    };
   }
 
   async createBatch(data: InsertCallBatch): Promise<CallBatch> {
@@ -453,6 +557,12 @@ export class DatabaseStorage implements IStorage {
   async getCallAttemptsByBatch(batchId: number): Promise<CallAttempt[]> {
     return db.select().from(callAttempts)
       .where(eq(callAttempts.batch_id, batchId))
+      .orderBy(desc(callAttempts.started_at));
+  }
+
+  async getCallAttemptsByLead(leadId: number): Promise<CallAttempt[]> {
+    return db.select().from(callAttempts)
+      .where(eq(callAttempts.lead_id, leadId))
       .orderBy(desc(callAttempts.started_at));
   }
 

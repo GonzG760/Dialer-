@@ -1,6 +1,6 @@
 import type { Express } from "express";
 import { type Server } from "http";
-import { storage } from "./storage";
+import { storage, makeFingerprint } from "./storage";
 import { enrichOne, enrichMany } from "./scraper";
 import { scrapeDirectory } from "./scraper-directory";
 import { scrapeRequestSchema, bulkScrapeRequestSchema, directoryScrapeRequestSchema } from "@shared/schema";
@@ -264,14 +264,15 @@ export async function registerRoutes(
 
   app.post("/api/lists", async (req, res) => {
     try {
-      const { name, source_url, pages_planned, scrape_limit } = req.body;
-      if (!name || !source_url) {
-        return res.status(400).json({ message: "Name and source_url are required" });
+      const { name, source, source_url, pages_planned, scrape_limit, pages_to_scrape } = req.body;
+      if (!name) {
+        return res.status(400).json({ message: "Name is required" });
       }
       const list = await storage.createList({
         name,
-        source_url,
-        pages_planned: pages_planned || 1,
+        source: source || "directory",
+        source_url: source_url || "",
+        pages_planned: pages_planned || pages_to_scrape || 1,
         scrape_limit: scrape_limit || null,
       });
       return res.json(list);
@@ -361,6 +362,7 @@ export async function registerRoutes(
               tags: "[]",
               lead_status: normalized.valid ? "new" : "invalid_phone",
               notes: null,
+              raw_source_url: r.source_page_url || null,
             };
           });
 
@@ -399,6 +401,120 @@ export async function registerRoutes(
     }
   });
 
+  // ==================== INGEST (Blueprint handoff endpoint) ====================
+
+  app.post("/api/ingest", async (req, res) => {
+    try {
+      const { list_id, list_name, source, source_url, pages_to_scrape, leads: ingestLeads } = req.body;
+
+      if (!ingestLeads || ingestLeads.length === 0) {
+        return res.json({ ok: true, created: 0, updated: 0, skipped: 0 });
+      }
+
+      let listId = list_id ? parseInt(list_id, 10) : null;
+      let listRow = listId ? await storage.getList(listId) : null;
+
+      if (!listRow) {
+        if (!list_name) {
+          return res.status(400).json({ message: "list_id not found; provide list_name to auto-create." });
+        }
+        listRow = await storage.createList({
+          name: (list_name || "").trim(),
+          source: source || "directory",
+          source_url: source_url || "",
+          pages_planned: pages_to_scrape || 1,
+        });
+        listId = listRow.id;
+      }
+
+      let created = 0;
+      let updated = 0;
+      let skipped = 0;
+
+      for (const lead of ingestLeads) {
+        const bn = (lead.business_name || "").trim();
+        const ph = (lead.phone_primary || lead.phone || "").trim();
+
+        if (!bn || !ph) {
+          skipped++;
+          continue;
+        }
+
+        const normalized = normalizePhone(ph);
+        if (!normalized.valid) {
+          skipped++;
+          continue;
+        }
+
+        const fp = makeFingerprint(bn, normalized.e164);
+
+        const hasEnrich = !!(lead.website || lead.address || lead.category || lead.city || lead.state || lead.zip);
+        const enrichStatus = hasEnrich ? "partial" : "none";
+
+        const crmData: InsertCrmLead = {
+          list_id: listId!,
+          business_name: bn,
+          phone_e164: normalized.e164,
+          phone_raw: ph,
+          phone_secondary: lead.phone_secondary || null,
+          listing_url: lead.raw_source_url || "",
+          website: lead.website || null,
+          address: lead.address || null,
+          city: lead.city || null,
+          state: lead.state || null,
+          zip: lead.zip || null,
+          category: lead.category || null,
+          tags: "[]",
+          lead_status: "new",
+          notes: null,
+          fingerprint: fp,
+          enrichment_status: enrichStatus,
+          owner: lead.owner || null,
+          raw_source_url: lead.raw_source_url || null,
+          raw_source_payload: lead.raw_source_payload ? JSON.stringify(lead.raw_source_payload) : null,
+        };
+
+        const beforeCount = await storage.getListLeadCount(listId!);
+        await storage.upsertCrmLead(crmData);
+        const afterCount = await storage.getListLeadCount(listId!);
+        if (afterCount > beforeCount) {
+          created++;
+        } else {
+          updated++;
+        }
+      }
+
+      return res.json({ ok: true, created, updated, skipped, list_id: listId });
+    } catch (err: any) {
+      console.error("Ingest error:", err);
+      return res.status(500).json({ message: "Ingest failed.", error: err.message });
+    }
+  });
+
+  // ==================== DIAL QUEUE ====================
+
+  app.get("/api/queue", async (req, res) => {
+    try {
+      const limit = parseInt((req.query.limit as string) || "50", 10);
+      const owner = (req.query.owner as string) || undefined;
+      const queue = await storage.getQueue(limit, owner);
+      return res.json(queue);
+    } catch (err: any) {
+      return res.status(500).json({ message: "Failed to load queue." });
+    }
+  });
+
+  // ==================== ANALYTICS ====================
+
+  app.get("/api/analytics", async (_req, res) => {
+    try {
+      const analytics = await storage.getAnalytics();
+      return res.json(analytics);
+    } catch (err: any) {
+      return res.status(500).json({ message: "Failed to load analytics." });
+    }
+  });
+
   // ==================== CRM LEADS ====================
 
   app.get("/api/lists/:id/leads", async (req, res) => {
@@ -428,15 +544,48 @@ export async function registerRoutes(
   app.patch("/api/crm-leads/:id", async (req, res) => {
     try {
       const id = parseInt(req.params.id, 10);
-      const { lead_status, notes, tags, callback_at } = req.body;
+      const { lead_status, notes, tags, owner, next_followup_at } = req.body;
       const update: any = {};
       if (lead_status) update.lead_status = lead_status;
       if (notes !== undefined) update.notes = notes;
       if (tags !== undefined) update.tags = typeof tags === "string" ? tags : JSON.stringify(tags);
+      if (owner !== undefined) update.owner = owner;
+      if (next_followup_at !== undefined) update.next_followup_at = next_followup_at ? new Date(next_followup_at) : null;
       const lead = await storage.updateCrmLead(id, update);
       return res.json(lead);
     } catch (err: any) {
       return res.status(500).json({ message: "Failed to update lead." });
+    }
+  });
+
+  app.post("/api/crm-leads/:id/status", async (req, res) => {
+    try {
+      const id = parseInt(req.params.id, 10);
+      const { dial_status, notes, next_followup_at, owner } = req.body;
+      if (!dial_status) return res.status(400).json({ message: "dial_status required" });
+
+      const lead = await storage.getCrmLead(id);
+      if (!lead) return res.status(404).json({ message: "Lead not found" });
+
+      const update: any = { lead_status: dial_status };
+      if (owner !== undefined) update.owner = owner;
+      if (next_followup_at) update.next_followup_at = new Date(next_followup_at);
+
+      if (notes) {
+        let existing: Record<string, any> = {};
+        if (lead.raw_source_payload) {
+          try { existing = JSON.parse(lead.raw_source_payload); } catch { existing = {}; }
+        }
+        existing._latest_note = notes;
+        existing._latest_note_at = new Date().toISOString();
+        update.raw_source_payload = JSON.stringify(existing);
+        update.notes = notes;
+      }
+
+      const updated = await storage.updateCrmLead(id, update);
+      return res.json({ ok: true, lead_id: id, dial_status: updated.lead_status });
+    } catch (err: any) {
+      return res.status(500).json({ message: "Failed to update status." });
     }
   });
 
@@ -460,7 +609,7 @@ export async function registerRoutes(
     try {
       const listId = parseInt(req.params.id, 10);
       const allLeads = await storage.listCrmLeads(listId, undefined, undefined, 5000, 0);
-      const fields = ["business_name", "phone_e164", "phone_raw", "address", "website", "category", "lead_status", "call_attempts", "notes", "listing_url"];
+      const fields = ["business_name", "phone_e164", "phone_raw", "address", "city", "state", "zip", "website", "category", "lead_status", "enrichment_status", "owner", "call_attempts", "notes", "listing_url"];
       const header = fields.join(",");
       const rows = allLeads.map((lead: any) =>
         fields.map((f) => {
@@ -474,6 +623,66 @@ export async function registerRoutes(
       return res.send(csv);
     } catch (err: any) {
       return res.status(500).json({ message: "CSV export failed." });
+    }
+  });
+
+  // ==================== CALL LOGS (Blueprint pattern) ====================
+
+  app.post("/api/calls", async (req, res) => {
+    try {
+      const { lead_id, provider, call_sid, started_at, ended_at, duration_sec,
+        recording_url, transcript, disposition, notes, analysis_json } = req.body;
+
+      if (!lead_id) return res.status(400).json({ message: "lead_id required" });
+
+      const lead = await storage.getCrmLead(lead_id);
+      if (!lead) return res.status(404).json({ message: "Lead not found" });
+
+      const attempt = await storage.createCallAttempt({
+        batch_id: 0,
+        lead_id,
+        vapi_call_id: call_sid || null,
+        provider: provider || "vapi",
+        status: disposition || "connected",
+        disposition: disposition || null,
+        notes: notes || null,
+        duration_sec: duration_sec || null,
+        transcript: transcript || null,
+        recording_url: recording_url || null,
+        analysis_json: analysis_json ? JSON.stringify(analysis_json) : null,
+        outcome_code: disposition || null,
+        metadata: null,
+      });
+
+      const update: any = {
+        call_attempts: (lead.call_attempts || 0) + 1,
+        last_call_at: new Date(),
+      };
+
+      if (disposition) {
+        update.lead_status = disposition;
+      }
+
+      if (disposition === "connected" && !lead.next_followup_at) {
+        update.next_followup_at = new Date();
+      }
+
+      await storage.updateCrmLead(lead_id, update);
+
+      return res.json({ ok: true, call_id: attempt.id, lead_id: lead.id });
+    } catch (err: any) {
+      console.error("Call log error:", err);
+      return res.status(500).json({ message: "Failed to create call log." });
+    }
+  });
+
+  app.get("/api/crm-leads/:id/calls", async (req, res) => {
+    try {
+      const leadId = parseInt(req.params.id, 10);
+      const calls = await storage.getCallAttemptsByLead(leadId);
+      return res.json(calls);
+    } catch (err: any) {
+      return res.status(500).json({ message: "Failed to load call history." });
     }
   });
 
@@ -593,6 +802,7 @@ export async function registerRoutes(
         lead_id,
         vapi_call_id: callResponse.id,
         status: "initiated",
+        provider: "vapi",
       });
 
       if (isDemoMode()) {
@@ -604,6 +814,8 @@ export async function registerRoutes(
               ended_at: new Date(),
               transcript: outcome.transcript,
               outcome_code: outcome.status,
+              duration_sec: outcome.duration,
+              disposition: outcome.status,
             });
             await storage.updateCrmLead(lead_id, {
               lead_status: outcome.status as any,
@@ -621,7 +833,8 @@ export async function registerRoutes(
 
       return res.json({ call_id: callResponse.id, attempt_id: attempt.id, demo: isDemoMode() });
     } catch (err: any) {
-      return res.status(500).json({ message: err.message || "Call failed." });
+      console.error("VAPI call error:", err);
+      return res.status(500).json({ message: "Failed to initiate call." });
     }
   });
 
@@ -648,8 +861,8 @@ export async function registerRoutes(
 
   app.get("/api/dnc", async (_req, res) => {
     try {
-      const list = await storage.listDnc();
-      return res.json(list);
+      const entries = await storage.listDnc();
+      return res.json(entries);
     } catch (err: any) {
       return res.status(500).json({ message: "Failed to load DNC list." });
     }

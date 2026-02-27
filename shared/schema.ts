@@ -167,6 +167,7 @@ export type ListStatus = typeof LIST_STATUSES[number];
 export const scrapeLists = pgTable("scrape_lists", {
   id: serial("id").primaryKey(),
   name: text("name").notNull(),
+  source: text("source").default("directory"),
   source_url: text("source_url").notNull(),
   pages_planned: integer("pages_planned").default(1),
   pages_scraped: integer("pages_scraped").default(0),
@@ -187,10 +188,14 @@ export const insertScrapeListSchema = createInsertSchema(scrapeLists).omit({
 export type InsertScrapeList = z.infer<typeof insertScrapeListSchema>;
 export type ScrapeList = typeof scrapeLists.$inferSelect;
 
+export const ENRICHMENT_STATUSES = ["none", "partial", "enriched", "failed"] as const;
+export type EnrichmentStatusType = typeof ENRICHMENT_STATUSES[number];
+
 export const LEAD_STATUSES = [
-  "new", "queued", "calling", "connected", "no_answer", "voicemail",
-  "busy", "failed", "callback", "not_interested", "do_not_call",
-  "wrong_number", "invalid_phone"
+  "new", "queued", "dialing", "calling", "connected", "no_answer",
+  "left_voicemail", "voicemail", "busy", "failed", "callback",
+  "follow_up", "booked_meeting", "not_interested", "do_not_call",
+  "disqualified", "wrong_number", "invalid_phone"
 ] as const;
 export type LeadStatus = typeof LEAD_STATUSES[number];
 
@@ -200,16 +205,24 @@ export const crmLeads = pgTable("crm_leads", {
   business_name: text("business_name").default(""),
   phone_e164: text("phone_e164").default(""),
   phone_raw: text("phone_raw").default(""),
+  phone_secondary: text("phone_secondary"),
   listing_url: text("listing_url").default(""),
   website: text("website"),
   address: text("address"),
   city: text("city"),
   state: text("state"),
+  zip: text("zip"),
   category: text("category"),
   tags: text("tags").default("[]"),
+  raw_source_url: text("raw_source_url"),
+  raw_source_payload: text("raw_source_payload"),
+  fingerprint: text("fingerprint"),
+  enrichment_status: text("enrichment_status").default("none"),
   lead_status: text("lead_status").default("new"),
+  owner: text("owner"),
   last_call_at: timestamp("last_call_at"),
   call_attempts: integer("call_attempts").default(0),
+  next_followup_at: timestamp("next_followup_at"),
   notes: text("notes"),
   created_at: timestamp("created_at").defaultNow(),
   updated_at: timestamp("updated_at").defaultNow(),
@@ -260,9 +273,10 @@ export type InsertCallBatch = z.infer<typeof insertCallBatchSchema>;
 export type CallBatch = typeof callBatches.$inferSelect;
 
 export const CALL_STATUSES = [
-  "initiated", "new", "queued", "calling", "connected", "no_answer",
-  "voicemail", "busy", "failed", "callback", "not_interested",
-  "do_not_call", "wrong_number", "invalid_phone"
+  "initiated", "new", "queued", "dialing", "calling", "connected", "no_answer",
+  "left_voicemail", "voicemail", "busy", "failed", "callback", "follow_up",
+  "booked_meeting", "not_interested", "do_not_call", "disqualified",
+  "wrong_number", "invalid_phone"
 ] as const;
 
 export const callAttempts = pgTable("call_attempts", {
@@ -270,12 +284,17 @@ export const callAttempts = pgTable("call_attempts", {
   batch_id: integer("batch_id").notNull(),
   lead_id: integer("lead_id").notNull(),
   vapi_call_id: text("vapi_call_id"),
+  provider: text("provider").default("vapi"),
   status: text("status").default("initiated"),
+  disposition: text("disposition"),
   started_at: timestamp("started_at").defaultNow(),
   ended_at: timestamp("ended_at"),
+  duration_sec: integer("duration_sec"),
   outcome_code: text("outcome_code"),
   transcript: text("transcript"),
   recording_url: text("recording_url"),
+  notes: text("notes"),
+  analysis_json: text("analysis_json"),
   metadata: text("metadata"),
 });
 
@@ -305,3 +324,16 @@ export const insertDncSchema = createInsertSchema(dncList).omit({
 
 export type InsertDnc = z.infer<typeof insertDncSchema>;
 export type DncEntry = typeof dncList.$inferSelect;
+
+export interface AnalyticsData {
+  total_lists: number;
+  total_leads: number;
+  leads_mvl_ready: number;
+  queued: number;
+  connected: number;
+  booked_meeting: number;
+  dnc: number;
+  follow_up: number;
+  connect_rate: number;
+  meeting_rate: number;
+}
