@@ -1,0 +1,597 @@
+# main.py
+# Replit-ready: Lead Gen (lists + ingest) + CRM/Dialer (queue + dispositions + call logs + basic analytics)
+# Minimum Viable Lead (MVL): business_name + phone_primary required to enter dial queue.
+#
+# Run:
+#   1) Create venv (optional in Replit) + install:
+#        pip install -r requirements.txt
+#   2) Start:
+#        uvicorn main:app --host 0.0.0.0 --port 8000
+#
+# Env (optional):
+#   DATABASE_URL=sqlite:///./app.db   (default)
+#   # for Postgres:
+#   # DATABASE_URL=postgresql+psycopg2://user:pass@host:5432/dbname
+
+import os
+import re
+import json
+import hashlib
+from datetime import datetime
+from enum import Enum
+from typing import Optional, List, Dict, Any
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from sqlalchemy import (
+    create_engine, Column, String, Integer, DateTime, Text, ForeignKey, UniqueConstraint
+)
+from sqlalchemy.orm import declarative_base, sessionmaker, relationship
+
+# -------------------------
+# Database
+# -------------------------
+DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./app.db")
+
+engine = create_engine(
+    DATABASE_URL,
+    connect_args={"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {},
+    pool_pre_ping=True,
+)
+SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+Base = declarative_base()
+
+# -------------------------
+# Enums
+# -------------------------
+class EnrichmentStatus(str, Enum):
+    none = "none"
+    partial = "partial"
+    enriched = "enriched"
+    failed = "failed"
+
+class DialStatus(str, Enum):
+    new = "new"
+    queued = "queued"
+    dialing = "dialing"
+    no_answer = "no_answer"
+    connected = "connected"
+    left_voicemail = "left_voicemail"
+    do_not_call = "do_not_call"
+    follow_up = "follow_up"
+    booked_meeting = "booked_meeting"
+    disqualified = "disqualified"
+
+# -------------------------
+# Models
+# -------------------------
+class ListModel(Base):
+    __tablename__ = "lists"
+    id = Column(String, primary_key=True)
+    name = Column(String, nullable=False)
+    source = Column(String, nullable=False, default="directory")
+    source_url = Column(Text, nullable=True)
+    pages_to_scrape = Column(Integer, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    leads = relationship("LeadListModel", back_populates="list")
+
+class LeadModel(Base):
+    __tablename__ = "leads"
+    id = Column(String, primary_key=True)
+
+    # MVL fields
+    business_name = Column(String, nullable=False)
+    phone_primary = Column(String, nullable=False)  # store as normalized digits (or E164 if you prefer)
+
+    # Optional enrichment
+    phone_secondary = Column(String, nullable=True)
+    website = Column(Text, nullable=True)
+    category = Column(String, nullable=True)
+    address = Column(String, nullable=True)
+    city = Column(String, nullable=True)
+    state = Column(String, nullable=True)
+    zip = Column(String, nullable=True)
+    raw_source_url = Column(Text, nullable=True)
+    raw_source_payload = Column(Text, nullable=True)  # JSON string
+
+    # System fields
+    fingerprint = Column(String, nullable=False, unique=True)  # de-dupe key
+    enrichment_status = Column(String, nullable=False, default=EnrichmentStatus.none.value)
+    dial_status = Column(String, nullable=False, default=DialStatus.new.value)
+    call_attempts = Column(Integer, nullable=False, default=0)
+    last_called_at = Column(DateTime, nullable=True)
+    next_followup_at = Column(DateTime, nullable=True)
+    owner = Column(String, nullable=True)
+
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    lists = relationship("LeadListModel", back_populates="lead")
+    calls = relationship("CallLogModel", back_populates="lead")
+
+class LeadListModel(Base):
+    __tablename__ = "lead_lists"
+    id = Column(String, primary_key=True)
+    lead_id = Column(String, ForeignKey("leads.id"), nullable=False)
+    list_id = Column(String, ForeignKey("lists.id"), nullable=False)
+    first_seen_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    __table_args__ = (UniqueConstraint("lead_id", "list_id", name="uq_lead_list"),)
+
+    lead = relationship("LeadModel", back_populates="lists")
+    list = relationship("ListModel", back_populates="leads")
+
+class CallLogModel(Base):
+    __tablename__ = "call_logs"
+    id = Column(String, primary_key=True)
+    lead_id = Column(String, ForeignKey("leads.id"), nullable=False)
+
+    # Dial/call metadata
+    provider = Column(String, nullable=True, default="vapi")
+    call_sid = Column(String, nullable=True)
+    started_at = Column(DateTime, nullable=True)
+    ended_at = Column(DateTime, nullable=True)
+    duration_sec = Column(Integer, nullable=True)
+    recording_url = Column(Text, nullable=True)
+    transcript = Column(Text, nullable=True)
+
+    # Rep notes + outcome
+    disposition = Column(String, nullable=True)  # should match DialStatus values ideally
+    notes = Column(Text, nullable=True)
+
+    # Gong-like analysis (optional)
+    analysis_json = Column(Text, nullable=True)  # JSON string with sentiment, objections, etc.
+
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+
+    lead = relationship("LeadModel", back_populates="calls")
+
+
+Base.metadata.create_all(bind=engine)
+
+# -------------------------
+# Helpers: IDs, Normalization, Fingerprinting
+# -------------------------
+def new_id(prefix: str) -> str:
+    # short unique id good enough for MVP
+    return f"{prefix}_{hashlib.md5(os.urandom(16)).hexdigest()[:12]}"
+
+def normalize_business_name(name: str) -> str:
+    name = (name or "").strip().lower()
+    name = re.sub(r"[^a-z0-9\s]", "", name)
+    name = re.sub(r"\s+", " ", name).strip()
+    return name
+
+def normalize_phone(phone: str) -> str:
+    # Minimal phone normalizer:
+    # - strips non-digits
+    # - if 10 digits assumes US and returns +1XXXXXXXXXX stored as digits only "1XXXXXXXXXX"
+    # You can switch to true E.164 format later.
+    digits = re.sub(r"\D", "", phone or "")
+    if len(digits) == 11 and digits.startswith("1"):
+        return digits
+    if len(digits) == 10:
+        return "1" + digits
+    # if weird length, keep digits as-is (still usable for de-dupe + logging)
+    return digits
+
+def make_fingerprint(business_name: str, phone_primary: str) -> str:
+    bn = normalize_business_name(business_name)
+    ph = normalize_phone(phone_primary)
+    raw = f"{ph}|{bn}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+def utcnow() -> datetime:
+    return datetime.utcnow()
+
+# -------------------------
+# Pydantic Schemas (API)
+# -------------------------
+class ListCreate(BaseModel):
+    name: str
+    source: str = "directory"
+    source_url: Optional[str] = None
+    pages_to_scrape: Optional[int] = None
+
+class ListOut(BaseModel):
+    id: str
+    name: str
+    source: str
+    source_url: Optional[str]
+    pages_to_scrape: Optional[int]
+    created_at: datetime
+
+class LeadIn(BaseModel):
+    # MVL required
+    business_name: str
+    phone_primary: str
+
+    # Optional fields
+    phone_secondary: Optional[str] = None
+    website: Optional[str] = None
+    category: Optional[str] = None
+    address: Optional[str] = None
+    city: Optional[str] = None
+    state: Optional[str] = None
+    zip: Optional[str] = None
+    raw_source_url: Optional[str] = None
+    raw_source_payload: Optional[Dict[str, Any]] = None
+
+    # Optional fields used by CRM
+    owner: Optional[str] = None
+
+class IngestBatch(BaseModel):
+    list_id: str
+    list_name: Optional[str] = None  # if list_id unknown, you can create on the fly
+    source: str = "directory"
+    source_url: Optional[str] = None
+    pages_to_scrape: Optional[int] = None
+    leads: List[LeadIn] = Field(default_factory=list)
+
+class LeadOut(BaseModel):
+    id: str
+    business_name: str
+    phone_primary: str
+    dial_status: str
+    call_attempts: int
+    last_called_at: Optional[datetime]
+    next_followup_at: Optional[datetime]
+    owner: Optional[str]
+    list_names: List[str] = Field(default_factory=list)
+
+    website: Optional[str] = None
+    category: Optional[str] = None
+    city: Optional[str] = None
+    state: Optional[str] = None
+
+class UpdateDialStatus(BaseModel):
+    dial_status: DialStatus
+    notes: Optional[str] = None
+    next_followup_at: Optional[datetime] = None
+    owner: Optional[str] = None
+
+class CallLogCreate(BaseModel):
+    lead_id: str
+    provider: Optional[str] = "vapi"
+    call_sid: Optional[str] = None
+    started_at: Optional[datetime] = None
+    ended_at: Optional[datetime] = None
+    duration_sec: Optional[int] = None
+    recording_url: Optional[str] = None
+    transcript: Optional[str] = None
+    disposition: Optional[DialStatus] = None
+    notes: Optional[str] = None
+    analysis_json: Optional[Dict[str, Any]] = None
+
+class AnalyticsOut(BaseModel):
+    total_lists: int
+    total_leads: int
+    leads_mvl_ready: int
+    queued: int
+    connected: int
+    booked_meeting: int
+    dnc: int
+    connect_rate: float
+    meeting_rate: float
+
+# -------------------------
+# App
+# -------------------------
+app = FastAPI(title="LeadGen + CRM Dialer (ZoomInfo/Outreach/Gong-ish MVP)")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # tighten later
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+def db_session():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+# -------------------------
+# Core Endpoints
+# -------------------------
+@app.get("/health")
+def health():
+    return {"ok": True, "time": utcnow().isoformat()}
+
+@app.post("/lists", response_model=ListOut)
+def create_list(payload: ListCreate):
+    with SessionLocal() as db:
+        list_id = new_id("list")
+        row = ListModel(
+            id=list_id,
+            name=payload.name.strip(),
+            source=payload.source.strip(),
+            source_url=payload.source_url,
+            pages_to_scrape=payload.pages_to_scrape,
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        return ListOut(**row.__dict__)
+
+@app.get("/lists", response_model=List[ListOut])
+def get_lists():
+    with SessionLocal() as db:
+        rows = db.query(ListModel).order_by(ListModel.created_at.desc()).all()
+        return [ListOut(**r.__dict__) for r in rows]
+
+@app.post("/ingest")
+def ingest_batch(payload: IngestBatch):
+    """
+    This is the seamless handoff:
+    Lead Gen app POSTs a batch here. We:
+      - Ensure list exists
+      - Upsert leads by fingerprint (de-dupe)
+      - Associate lead <-> list
+      - Only MVL-ready leads are left in dial_status='new' (eligible for queue)
+    """
+    if not payload.leads:
+        return {"ok": True, "created": 0, "updated": 0, "skipped": 0}
+
+    with SessionLocal() as db:
+        # Ensure list exists
+        list_row = db.query(ListModel).filter(ListModel.id == payload.list_id).first()
+        if not list_row:
+            # If list_id not found, create it using provided metadata
+            if not payload.list_name:
+                raise HTTPException(status_code=400, detail="list_id not found; provide list_name to auto-create.")
+            list_row = ListModel(
+                id=payload.list_id,
+                name=payload.list_name.strip(),
+                source=payload.source.strip(),
+                source_url=payload.source_url,
+                pages_to_scrape=payload.pages_to_scrape,
+            )
+            db.add(list_row)
+            db.commit()
+            db.refresh(list_row)
+
+        created = 0
+        updated = 0
+        skipped = 0
+
+        for lead in payload.leads:
+            # MVL gating: require business + phone for a usable lead record
+            bn = (lead.business_name or "").strip()
+            ph = (lead.phone_primary or "").strip()
+            if not bn or not ph:
+                skipped += 1
+                continue
+
+            phone_norm = normalize_phone(ph)
+            if not phone_norm:
+                skipped += 1
+                continue
+
+            fp = make_fingerprint(bn, phone_norm)
+
+            existing = db.query(LeadModel).filter(LeadModel.fingerprint == fp).first()
+            raw_payload_str = json.dumps(lead.raw_source_payload) if lead.raw_source_payload else None
+
+            if existing:
+                # update optional fields if missing / new info appears
+                existing.updated_at = utcnow()
+                existing.business_name = existing.business_name or bn
+                existing.phone_primary = existing.phone_primary or phone_norm
+
+                # Optional enrichments (only overwrite if existing is empty and new is present)
+                for attr in [
+                    "phone_secondary", "website", "category", "address", "city", "state", "zip", "raw_source_url"
+                ]:
+                    val = getattr(lead, attr)
+                    if val and not getattr(existing, attr):
+                        setattr(existing, attr, val)
+
+                # Raw payload: keep latest (or you could append)
+                if raw_payload_str:
+                    existing.raw_source_payload = raw_payload_str
+
+                if lead.owner and not existing.owner:
+                    existing.owner = lead.owner
+
+                # Determine enrichment status
+                has_any_enrich = any([existing.website, existing.address, existing.category, existing.city, existing.state, existing.zip])
+                existing.enrichment_status = EnrichmentStatus.partial.value if has_any_enrich else EnrichmentStatus.none.value
+
+                updated += 1
+                lead_id = existing.id
+            else:
+                lead_id = new_id("lead")
+                row = LeadModel(
+                    id=lead_id,
+                    business_name=bn,
+                    phone_primary=phone_norm,
+                    phone_secondary=lead.phone_secondary,
+                    website=lead.website,
+                    category=lead.category,
+                    address=lead.address,
+                    city=lead.city,
+                    state=lead.state,
+                    zip=lead.zip,
+                    raw_source_url=lead.raw_source_url,
+                    raw_source_payload=raw_payload_str,
+                    fingerprint=fp,
+                    enrichment_status=EnrichmentStatus.partial.value
+                    if any([lead.website, lead.address, lead.category, lead.city, lead.state, lead.zip])
+                    else EnrichmentStatus.none.value,
+                    dial_status=DialStatus.new.value,  # NEW means eligible for queue
+                    owner=lead.owner,
+                    created_at=utcnow(),
+                    updated_at=utcnow(),
+                )
+                db.add(row)
+                created += 1
+
+            # Associate lead to list (tracks where it came from)
+            assoc = db.query(LeadListModel).filter(
+                LeadListModel.lead_id == lead_id,
+                LeadListModel.list_id == list_row.id
+            ).first()
+            if not assoc:
+                db.add(LeadListModel(id=new_id("ll"), lead_id=lead_id, list_id=list_row.id, first_seen_at=utcnow()))
+
+        db.commit()
+        return {"ok": True, "created": created, "updated": updated, "skipped": skipped, "list_id": list_row.id}
+
+@app.get("/queue", response_model=List[LeadOut])
+def get_queue(
+    limit: int = Query(50, ge=1, le=500),
+    owner: Optional[str] = None,
+):
+    """
+    Dialer queue:
+      - MVL-ready leads only (by schema they always are if stored)
+      - dial_status in ('new','queued') (you can choose to only show 'new')
+      - ordered by oldest first (or change to score later)
+    """
+    with SessionLocal() as db:
+        q = db.query(LeadModel).filter(LeadModel.dial_status.in_([DialStatus.new.value, DialStatus.queued.value]))
+        if owner:
+            q = q.filter(LeadModel.owner == owner)
+
+        rows = q.order_by(LeadModel.created_at.asc()).limit(limit).all()
+
+        out: List[LeadOut] = []
+        for r in rows:
+            list_names = [ll.list.name for ll in r.lists if ll.list]
+            out.append(LeadOut(
+                id=r.id,
+                business_name=r.business_name,
+                phone_primary=r.phone_primary,
+                dial_status=r.dial_status,
+                call_attempts=r.call_attempts,
+                last_called_at=r.last_called_at,
+                next_followup_at=r.next_followup_at,
+                owner=r.owner,
+                list_names=list_names,
+                website=r.website,
+                category=r.category,
+                city=r.city,
+                state=r.state,
+            ))
+        return out
+
+@app.post("/leads/{lead_id}/status")
+def update_lead_status(lead_id: str, payload: UpdateDialStatus):
+    with SessionLocal() as db:
+        lead = db.query(LeadModel).filter(LeadModel.id == lead_id).first()
+        if not lead:
+            raise HTTPException(status_code=404, detail="Lead not found")
+
+        lead.dial_status = payload.dial_status.value
+        lead.updated_at = utcnow()
+
+        if payload.owner is not None:
+            lead.owner = payload.owner
+
+        if payload.next_followup_at is not None:
+            lead.next_followup_at = payload.next_followup_at
+
+        # Notes live on call logs, but for quick MVP you can stash notes in raw payload too
+        if payload.notes:
+            existing_payload = {}
+            try:
+                existing_payload = json.loads(lead.raw_source_payload) if lead.raw_source_payload else {}
+            except Exception:
+                existing_payload = {}
+            existing_payload["_latest_note"] = payload.notes
+            existing_payload["_latest_note_at"] = utcnow().isoformat()
+            lead.raw_source_payload = json.dumps(existing_payload)
+
+        db.commit()
+        return {"ok": True, "lead_id": lead_id, "dial_status": lead.dial_status}
+
+@app.post("/calls")
+def create_call_log(payload: CallLogCreate):
+    """
+    Dialer/VAPI posts call results here after each call.
+    We:
+      - create a call log row
+      - increment attempts
+      - update lead dial_status to disposition if provided
+      - update last_called_at / follow-up
+    """
+    with SessionLocal() as db:
+        lead = db.query(LeadModel).filter(LeadModel.id == payload.lead_id).first()
+        if not lead:
+            raise HTTPException(status_code=404, detail="Lead not found")
+
+        call_id = new_id("call")
+        analysis_str = json.dumps(payload.analysis_json) if payload.analysis_json else None
+
+        row = CallLogModel(
+            id=call_id,
+            lead_id=lead.id,
+            provider=payload.provider,
+            call_sid=payload.call_sid,
+            started_at=payload.started_at,
+            ended_at=payload.ended_at,
+            duration_sec=payload.duration_sec,
+            recording_url=payload.recording_url,
+            transcript=payload.transcript,
+            disposition=payload.disposition.value if payload.disposition else None,
+            notes=payload.notes,
+            analysis_json=analysis_str,
+            created_at=utcnow(),
+        )
+        db.add(row)
+
+        # Update lead stats
+        lead.call_attempts += 1
+        lead.last_called_at = utcnow()
+        lead.updated_at = utcnow()
+
+        if payload.disposition:
+            lead.dial_status = payload.disposition.value
+
+        # simple follow-up default rule:
+        # - if connected but not booked, set follow-up 2 days later
+        if payload.disposition == DialStatus.connected and not lead.next_followup_at:
+            lead.next_followup_at = utcnow()
+
+        db.commit()
+        return {"ok": True, "call_id": call_id, "lead_id": lead.id}
+
+@app.get("/analytics", response_model=AnalyticsOut)
+def analytics():
+    """
+    Very basic ZoomInfo/Outreach-style rollup for MVP.
+    """
+    with SessionLocal() as db:
+        total_lists = db.query(ListModel).count()
+        total_leads = db.query(LeadModel).count()
+
+        # MVL-ready == in DB (because MVL is required to store), but keep the metric explicit
+        leads_mvl_ready = db.query(LeadModel).count()
+
+        queued = db.query(LeadModel).filter(LeadModel.dial_status == DialStatus.queued.value).count()
+        connected = db.query(LeadModel).filter(LeadModel.dial_status == DialStatus.connected.value).count()
+        booked_meeting = db.query(LeadModel).filter(LeadModel.dial_status == DialStatus.booked_meeting.value).count()
+        dnc = db.query(LeadModel).filter(LeadModel.dial_status == DialStatus.do_not_call.value).count()
+
+        # Connect rate over attempted leads (call_attempts > 0)
+        attempted = db.query(LeadModel).filter(LeadModel.call_attempts > 0).count()
+        connect_rate = (connected / attempted) if attempted else 0.0
+        meeting_rate = (booked_meeting / attempted) if attempted else 0.0
+
+        return AnalyticsOut(
+            total_lists=total_lists,
+            total_leads=total_leads,
+            leads_mvl_ready=leads_mvl_ready,
+            queued=queued,
+            connected=connected,
+            booked_meeting=booked_meeting,
+            dnc=dnc,
+            connect_rate=round(connect_rate, 4),
+            meeting_rate=round(meeting_rate, 4),
+        )
