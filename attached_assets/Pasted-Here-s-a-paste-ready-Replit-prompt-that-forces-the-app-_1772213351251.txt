@@ -1,0 +1,121 @@
+Here’s a paste-ready Replit prompt that forces the app to collect ALL listings (not just the first), and to paginate until done. It also bakes in debugging + verification so you can prove it’s actually scraping 30/30 per page and hundreds+ across pages.
+
+You are working on my Replit web app that scrapes business listings (starting with YellowPages / YP-like results pages). Right now the scraper only returns the FIRST listing. Fix this completely.
+
+GOAL
+Given a search results URL (example: YellowPages “plumbers san diego ca”), the app must extract EVERY listing on the page (often ~30), then automatically navigate to the next results pages and keep extracting until no more pages (or until a user-defined maxPages/maxResults limit is reached). Output must include a list of businesses with phone numbers (and other fields if available).
+
+NON-NEGOTIABLE ACCEPTANCE CRITERIA (must implement + demonstrate)
+1) For a results page with N listings visible in the DOM, the scraper returns N records (not 1).
+2) It must paginate and collect across pages (e.g., page 1 + page 2 + …) until the end or until maxPages/maxResults.
+3) It must dedupe results (same business/phone/address) so paging doesn’t create duplicates.
+4) It must log counts clearly:
+   - “Found X listing cards on page Y”
+   - “Extracted Z valid phones on page Y”
+   - “Total collected so far: T”
+5) It must export results as JSON and CSV, and the UI must show total collected + preview rows.
+6) Add a “Test Mode” button that scrapes only 1 page and prints listing-card count vs extracted record count so I can verify it immediately.
+
+TECHNICAL REQUIREMENTS
+- Use Playwright (preferred) for robust scraping of dynamic pages (scroll, JS-rendered elements).
+- Do NOT use a single querySelector that returns one element. Use querySelectorAll / locator.all() and iterate every card.
+- Support infinite scroll pages AND classic “Next” pagination:
+  A) If a “Next” button exists and is enabled, click it and continue.
+  B) If no next button but the page loads more results on scroll, scroll until no new cards appear for 2 consecutive checks, then stop.
+- Handle “click to reveal phone” patterns:
+  - If phone is partially hidden or behind a button, click the phone/reveal element inside the listing card and then re-read the phone text.
+- Be resilient:
+  - Retry navigation and extraction if the page is slow.
+  - Add timeouts and guardrails so it doesn’t hang forever.
+- Add a configuration object:
+  - maxPages (default 10)
+  - maxResults (default 1000)
+  - delayMs between page actions (default 500–1200 randomized)
+  - headless (default true)
+- Normalize phones to E.164 when possible (or at least strip non-digits + keep country code if present).
+- Store the raw listing URL (detail page link) when available.
+
+DATA FIELDS TO EXTRACT (best-effort)
+- business_name (required)
+- phone (required when present)
+- address (optional)
+- website (optional)
+- categories (optional)
+- rating / review_count (optional)
+- source_url (the page scraped)
+- listing_url (detail page)
+
+YP-SPECIFIC IMPLEMENTATION (do this first, then make it modular)
+Implement a “parser” for YellowPages-style DOM:
+- Identify the container for each listing card (often an “organic” result card).
+- Within EACH card, locate:
+  - business name element
+  - phone element (or phone reveal button)
+  - address element
+  - website link
+IMPORTANT: The bug is that we’re only extracting from the first card. Fix by selecting ALL cards and looping.
+
+PAGINATION LOGIC (required)
+- Detect current page number if possible, otherwise maintain an internal counter.
+- For each page:
+  1) wait for listing cards to load
+  2) count cards in DOM
+  3) extract from every card
+  4) dedupe + append
+  5) decide next step:
+     - click “Next” if present and enabled; else attempt scroll-load; else stop
+- Stop conditions:
+  - reached maxPages OR maxResults
+  - “Next” not found/disabled and no new cards after scrolling
+
+UI/UX REQUIREMENTS
+- Input: “Results URL” field
+- Optional: maxPages, maxResults, headless toggle
+- Button: “Scrape”
+- Button: “Test Mode (1 page)”
+- Live progress panel that shows page number and totals as it runs
+- Results table preview (first 20)
+- Download buttons: CSV and JSON
+
+API DESIGN
+- Backend endpoint: POST /api/scrape with { url, maxPages, maxResults, headless }
+- Response returns { total, pagesScraped, results: [...] }
+- Frontend calls this endpoint and renders progress + output.
+
+DEBUGGING / VERIFICATION (mandatory)
+Add a “verification report” returned at the end:
+- perPage: [{ pageIndex, domCardCount, extractedCount, validPhonesCount, newRecordsAdded }]
+- totals: { pagesScraped, totalCardsSeen, totalExtracted, totalValidPhones, totalAfterDedupe }
+If domCardCount is 30 and extractedCount is 1, fail the run and print a clear error.
+
+DELIVERABLES
+- Update the scraper to meet the acceptance criteria above.
+- Refactor into:
+  - scraper/runner (playwright)
+  - parsers/yellowpages (site-specific selectors)
+  - utils/phoneNormalize, dedupe
+- Provide a short README section: “How to run locally” and “How to verify it’s not only scraping the first listing”.
+
+IMPORTANT: When you finish, run Test Mode on a sample URL and print:
+- domCardCount
+- extractedCount
+- example of first 3 extracted records
+so we can confirm it’s scraping all listings.
+
+Why this works (in plain English)
+
+Your current bug is almost always one of these:
+	•	using querySelector(...) instead of querySelectorAll(...) (grabs the first match only)
+	•	building the extraction logic outside the loop (so it never iterates cards)
+	•	pagination/scroll never runs, so you only ever see page 1 (and maybe only the first card)
+
+The prompt above forces Replit to:
+	•	count DOM cards vs records extracted (so it can’t “look good” while failing)
+	•	loop every card
+	•	paginate / scroll until done
+	•	return a per-page verification report
+
+If you paste this and it still only returns 1, tell me:
+	1.	the exact URL pattern you’re testing (or a sanitized example), and
+	2.	whether the phone numbers are visible immediately or require a click,
+and I’ll tailor the selectors/pagination logic to that page structure.

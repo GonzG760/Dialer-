@@ -54,7 +54,7 @@ import {
   SiTiktok,
 } from "react-icons/si";
 import { FaXTwitter } from "react-icons/fa6";
-import type { Lead, DirectoryLead, DirectoryScrapeResponse } from "@shared/schema";
+import type { Lead, DirectoryLead, DirectoryScrapeResponse, VerificationReport } from "@shared/schema";
 
 function confidenceColor(conf: number): string {
   if (conf >= 0.7) return "text-emerald-600 dark:text-emerald-400";
@@ -366,6 +366,7 @@ function DirectoryLeadsTable({
             <TableHead className="min-w-[160px]">Business</TableHead>
             <TableHead className="min-w-[120px]">Phone</TableHead>
             <TableHead className="min-w-[120px]">Industry</TableHead>
+            <TableHead className="min-w-[140px]">Address</TableHead>
             <TableHead className="min-w-[100px]">Source</TableHead>
             <TableHead className="min-w-[60px] text-center">Conf</TableHead>
             <TableHead className="w-10"></TableHead>
@@ -386,6 +387,9 @@ function DirectoryLeadsTable({
               </TableCell>
               <TableCell className="text-sm font-mono">{lead.phone || "-"}</TableCell>
               <TableCell className="text-sm">{lead.industry || "-"}</TableCell>
+              <TableCell className="text-sm">
+                <span className="truncate block max-w-[160px]">{lead.address || "-"}</span>
+              </TableCell>
               <TableCell className="text-sm">
                 <span className="truncate block max-w-[120px]">{lead.domain || "-"}</span>
               </TableCell>
@@ -487,6 +491,27 @@ export default function Home() {
     },
     onError: (err: Error) => {
       toast({ title: "Directory scraping failed", description: err.message, variant: "destructive" });
+    },
+  });
+
+  const testModeMutation = useMutation({
+    mutationFn: async (url: string) => {
+      const res = await apiRequest("POST", "/api/scrape_directory/test", { url, max_pages: 1, max_listings: 100, delay_seconds: 0.5 });
+      return res.json();
+    },
+    onSuccess: (data: any) => {
+      setDirResult({
+        count: data.total_extracted,
+        pages_scraped: data.verification?.totals?.pagesScraped || 1,
+        saved: false,
+        results: [],
+        errors: data.errors || [],
+        verification: data.verification,
+      });
+      toast({ title: `Test: ${data.total_extracted} listings extracted from 1 page` });
+    },
+    onError: (err: Error) => {
+      toast({ title: "Test mode failed", description: err.message, variant: "destructive" });
     },
   });
 
@@ -712,9 +737,26 @@ export default function Home() {
                         />
                       </div>
                     </div>
-                    <p className="text-[11px] text-muted-foreground mt-2">
-                      Respects robots.txt, rate-limits requests, deduplicates by phone/name, and paginates automatically.
-                    </p>
+                    <div className="flex items-center justify-between mt-3">
+                      <p className="text-[11px] text-muted-foreground">
+                        Respects robots.txt, rate-limits requests, deduplicates, paginates automatically.
+                      </p>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={testModeMutation.isPending || directoryMutation.isPending || !directoryUrl.trim()}
+                        onClick={() => testModeMutation.mutate(directoryUrl.trim())}
+                        data-testid="button-test-mode"
+                      >
+                        {testModeMutation.isPending ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin mr-1" />
+                        ) : (
+                          <Search className="w-3.5 h-3.5 mr-1" />
+                        )}
+                        Test (1 page)
+                      </Button>
+                    </div>
                   </form>
                 </TabsContent>
               </Tabs>
@@ -725,6 +767,7 @@ export default function Home() {
             {enrichMutation.isPending && <LoadingCard message="Enriching..." />}
             {bulkMutation.isPending && <LoadingCard message="Bulk enriching..." />}
             {directoryMutation.isPending && <LoadingCard message="Scraping directory..." />}
+            {testModeMutation.isPending && <LoadingCard message="Running test scrape (1 page)..." />}
             {!enrichMutation.isPending && enrichMutation.data && (
               <EnrichResultCard lead={enrichMutation.data} />
             )}
@@ -741,18 +784,53 @@ export default function Home() {
                 </CardContent>
               </Card>
             )}
-            {!directoryMutation.isPending && dirResult && (
+            {!directoryMutation.isPending && !testModeMutation.isPending && dirResult && (
               <Card data-testid="card-dir-result">
                 <CardContent className="pt-6">
                   <div className="flex items-center gap-2 mb-2">
                     <CheckCircle2 className="w-4 h-4 text-emerald-500" />
-                    <p className="text-sm font-medium">Directory scrape complete</p>
+                    <p className="text-sm font-medium">
+                      {dirResult.saved === false && dirResult.results.length === 0
+                        ? "Test scrape complete"
+                        : "Directory scrape complete"}
+                    </p>
                   </div>
                   <div className="space-y-1 text-xs text-muted-foreground">
                     <p data-testid="text-dir-count">{dirResult.count} listings found</p>
-                    <p>{dirResult.pages_scraped} pages scraped</p>
-                    <p>{dirResult.saved ? "Saved to database" : "Not saved"}</p>
+                    <p>{dirResult.pages_scraped} page{dirResult.pages_scraped !== 1 ? "s" : ""} scraped</p>
+                    <p>{dirResult.saved ? "Saved to database" : "Not saved (preview only)"}</p>
                   </div>
+                  {dirResult.verification && (
+                    <div className="mt-3 p-3 rounded-lg bg-accent/40 border text-xs space-y-2" data-testid="verification-report">
+                      <p className="font-semibold text-foreground">Verification Report</p>
+                      <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-muted-foreground">
+                        <span>DOM cards seen:</span>
+                        <span className="font-mono">{dirResult.verification.totals.totalCardsSeen}</span>
+                        <span>Records extracted:</span>
+                        <span className="font-mono">{dirResult.verification.totals.totalExtracted}</span>
+                        <span>Valid phones:</span>
+                        <span className="font-mono">{dirResult.verification.totals.totalValidPhones}</span>
+                        <span>After dedup:</span>
+                        <span className="font-mono font-semibold text-foreground">{dirResult.verification.totals.totalAfterDedupe}</span>
+                      </div>
+                      {dirResult.verification.perPage.length > 1 && (
+                        <div className="pt-1 border-t space-y-1">
+                          <p className="font-medium text-muted-foreground">Per-page breakdown:</p>
+                          {dirResult.verification.perPage.map((p, i) => (
+                            <div key={i} className="flex items-center gap-2 text-[11px] text-muted-foreground">
+                              <span className="font-mono">Page {p.pageIndex}:</span>
+                              <span>{p.domCardCount} DOM</span>
+                              <span className="text-muted-foreground/50">/</span>
+                              <span>{p.extractedCount} extracted</span>
+                              <span className="text-muted-foreground/50">/</span>
+                              <span>{p.newRecordsAdded} new</span>
+                              <span className="ml-auto text-[10px] font-mono opacity-60">{p.strategy}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
                   {dirResult.errors.length > 0 && (
                     <div className="mt-2 space-y-1">
                       {dirResult.errors.map((e, i) => (
@@ -766,7 +844,7 @@ export default function Home() {
                 </CardContent>
               </Card>
             )}
-            {!enrichMutation.isPending && !enrichMutation.data && !bulkMutation.isPending && !bulkMutation.data && !directoryMutation.isPending && !dirResult && (
+            {!enrichMutation.isPending && !enrichMutation.data && !bulkMutation.isPending && !bulkMutation.data && !directoryMutation.isPending && !testModeMutation.isPending && !dirResult && (
               <Card>
                 <CardContent className="pt-6 text-center py-10">
                   <div className="inline-flex items-center justify-center w-10 h-10 rounded-2xl bg-accent/60 mb-2">

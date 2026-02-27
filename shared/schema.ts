@@ -74,6 +74,8 @@ export const directoryLeads = pgTable("directory_leads", {
   business_name: text("business_name").default(""),
   phone: text("phone").default(""),
   industry: text("industry").default(""),
+  address: text("address").default(""),
+  website: text("website").default(""),
   listing_url: text("listing_url").default(""),
   source_page_url: text("source_page_url").default(""),
   domain: text("domain").default(""),
@@ -120,11 +122,34 @@ export interface DirectoryListingResult {
   business_name: string;
   phone: string;
   industry: string;
+  address: string;
+  website: string;
   listing_url: string;
   source_page_url: string;
   domain: string;
   confidence: number;
   notes: string;
+}
+
+export interface PageVerification {
+  pageIndex: number;
+  pageUrl: string;
+  domCardCount: number;
+  extractedCount: number;
+  validPhonesCount: number;
+  newRecordsAdded: number;
+  strategy: string;
+}
+
+export interface VerificationReport {
+  perPage: PageVerification[];
+  totals: {
+    pagesScraped: number;
+    totalCardsSeen: number;
+    totalExtracted: number;
+    totalValidPhones: number;
+    totalAfterDedupe: number;
+  };
 }
 
 export interface DirectoryScrapeResponse {
@@ -133,4 +158,5 @@ export interface DirectoryScrapeResponse {
   saved: boolean;
   results: DirectoryListingResult[];
   errors: string[];
+  verification: VerificationReport;
 }

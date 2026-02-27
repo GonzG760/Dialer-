@@ -33,6 +33,7 @@ A full-stack lead enrichment tool that scrapes business contact information from
 
 ### Directory Scraping
 - `POST /api/scrape_directory` - Scrape a directory page with pagination (body: `{ url, max_pages, max_listings, delay_seconds, save }`)
+- `POST /api/scrape_directory/test` - Test scrape (1 page, no save, returns verification report + 3 sample records)
 - `GET /api/directory_leads` - List directory leads (query: `?q=search&limit=500`)
 - `DELETE /api/directory_leads/:id` - Delete a directory lead
 - `DELETE /api/directory_leads` - Clear all directory leads
@@ -45,7 +46,7 @@ A full-stack lead enrichment tool that scrapes business contact information from
 id, input_url, final_url, domain, business_name, industry, phone, emails, address, socials (JSON string), confidence (float 0-1), notes, created_at
 
 ### directory_leads table
-id, business_name, phone, industry, listing_url, source_page_url, domain, confidence (float 0-1), notes, created_at
+id, business_name, phone, industry, address, website, listing_url, source_page_url, domain, confidence (float 0-1), notes, created_at
 
 ## Dependencies
 

@@ -140,6 +140,8 @@ export async function registerRoutes(
           business_name: r.business_name,
           phone: r.phone,
           industry: r.industry,
+          address: r.address || "",
+          website: r.website || "",
           listing_url: r.listing_url,
           source_page_url: r.source_page_url,
           domain: r.domain || "",
@@ -154,6 +156,37 @@ export async function registerRoutes(
     } catch (err: any) {
       console.error("Directory scrape error:", err);
       return res.status(500).json({ message: "Directory scraping failed.", error: err.message });
+    }
+  });
+
+  app.post("/api/scrape_directory/test", async (req, res) => {
+    try {
+      const parsed = directoryScrapeRequestSchema.safeParse({ ...req.body, save: false });
+      if (!parsed.success) {
+        return res.status(400).json({ message: "Invalid request", errors: parsed.error.errors });
+      }
+
+      const { url } = parsed.data;
+      const response = await scrapeDirectory(url, 1, 100, 0.5);
+
+      const firstThree = response.results.slice(0, 3).map(r => ({
+        business_name: r.business_name,
+        phone: r.phone,
+        industry: r.industry,
+        address: r.address,
+        listing_url: r.listing_url,
+      }));
+
+      return res.json({
+        test_mode: true,
+        verification: response.verification,
+        sample_records: firstThree,
+        total_extracted: response.count,
+        errors: response.errors,
+      });
+    } catch (err: any) {
+      console.error("Test mode error:", err);
+      return res.status(500).json({ message: "Test mode failed.", error: err.message });
     }
   });
 
@@ -190,7 +223,7 @@ export async function registerRoutes(
   app.get("/api/export/directory/csv", async (_req, res) => {
     try {
       const allLeads = await storage.listDirectoryLeads(undefined, 5000);
-      const fields = ["business_name", "phone", "industry", "listing_url", "source_page_url", "domain", "confidence", "notes", "created_at"];
+      const fields = ["business_name", "phone", "industry", "address", "website", "listing_url", "source_page_url", "domain", "confidence", "notes", "created_at"];
       const header = fields.join(",");
       const rows = allLeads.map((lead: any) =>
         fields.map((f) => {
