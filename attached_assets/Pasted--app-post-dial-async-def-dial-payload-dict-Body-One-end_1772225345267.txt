@@ -1,0 +1,63 @@
+@app.post("/dial")
+async def dial(payload: dict = Body(...)):
+    """
+    One endpoint for the Quick Dialer:
+    - creates lead (if needed)
+    - initiates Vapi call
+    - stores call row
+    """
+    # 1) Create lead first
+    lead_resp = api_create_lead(payload)
+    # If api_create_lead returned JSONResponse (error), pass it through
+    if isinstance(lead_resp, JSONResponse):
+        return lead_resp
+    lead_id = lead_resp["lead_id"]
+    lead = lead_resp["lead"]
+
+    # 2) Validate env
+    assistant_id = _env("VAPI_ASSISTANT_ID")
+    phone_number_id = _env("VAPI_PHONE_NUMBER_ID")
+    if not assistant_id or not phone_number_id:
+        return JSONResponse({"ok": False, "error": "Missing VAPI_ASSISTANT_ID or VAPI_PHONE_NUMBER_ID"}, status_code=400)
+
+    # 3) Place call
+    e164 = lead.get("phone_e164","")
+    try:
+        call_obj = await create_outbound_call(
+            customer_number_e164=e164,
+            assistant_id=assistant_id,
+            phone_number_id=phone_number_id,
+            metadata={
+                "leadId": lead_id,
+                "business": lead.get("business_name",""),
+                "industry": lead.get("industry",""),
+                "list": lead.get("list_name",""),
+                "territory": lead.get("territory",""),
+                "owner": lead.get("owner",""),
+                "city": lead.get("city",""),
+                "county": lead.get("county",""),
+                "zip": lead.get("zip",""),
+            },
+        )
+
+        call_id = call_obj.get("id")
+        create_call_row({
+            "call_id": call_id,
+            "lead_id": lead_id,
+            "customer_number": e164,
+            "assistant_id": assistant_id,
+            "phone_number_id": phone_number_id,
+            "status": call_obj.get("status","queued"),
+            "list_name": lead.get("list_name",""),
+            "territory": lead.get("territory",""),
+            "owner": lead.get("owner",""),
+            "industry": lead.get("industry",""),
+            "city": lead.get("city",""),
+            "county": lead.get("county",""),
+            "state": lead.get("state",""),
+            "zip": lead.get("zip",""),
+        })
+
+        return {"ok": True, "lead_id": lead_id, "call_id": call_id, "call": call_obj}
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e), "lead_id": lead_id}, status_code=500)

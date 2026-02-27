@@ -4,7 +4,10 @@ import { storage, makeFingerprint } from "./storage";
 import { enrichOne, enrichMany } from "./scraper";
 import { scrapeDirectory } from "./scraper-directory";
 import { scrapeRequestSchema, bulkScrapeRequestSchema, directoryScrapeRequestSchema } from "@shared/schema";
-import type { EnrichResult, InsertDirectoryLead, InsertCrmLead } from "@shared/schema";
+import type { EnrichResult, InsertDirectoryLead, InsertCrmLead, CrmLead } from "@shared/schema";
+import { callAttempts } from "@shared/schema";
+import { db } from "./db";
+import { desc } from "drizzle-orm";
 import { parsePhoneNumber, isValidPhoneNumber } from "libphonenumber-js";
 import {
   makeCall, isDemoMode, startBatchRunner, pauseBatch, resumeBatch, stopBatch,
@@ -557,6 +560,153 @@ export async function registerRoutes(
       return res.json(analytics);
     } catch (err: any) {
       return res.status(500).json({ message: "Failed to load analytics." });
+    }
+  });
+
+  app.get("/api/call_analytics", async (req, res) => {
+    try {
+      const {
+        list_name, territory, owner, industry, city, county, zip,
+        start, end, cadence
+      } = req.query as Record<string, string | undefined>;
+
+      const lists = await storage.listLists();
+      const listNameToId = new Map(lists.map(l => [l.name, l.id]));
+
+      let targetListIds: number[] | null = null;
+      if (list_name) {
+        const id = listNameToId.get(list_name);
+        if (id !== undefined) {
+          targetListIds = [id];
+        } else {
+          return res.json({
+            filters: { list_name, territory, owner, industry, city, county, zip, start, end, cadence: cadence || "daily" },
+            totals: { total_calls: 0, connected_calls: 0, qualified_calls: 0, dnc_signals: 0 },
+            by_status: [], by_ended_reason: [], series: [],
+            dropdowns: { lists: lists.map(l => l.name).sort(), owners: [], industries: [], cities: [], zips: [] },
+          });
+        }
+      }
+
+      const allLeads: CrmLead[] = [];
+      const listsToQuery = targetListIds
+        ? lists.filter(l => targetListIds!.includes(l.id))
+        : lists;
+      for (const list of listsToQuery) {
+        let offset = 0;
+        const pageSize = 1000;
+        while (true) {
+          const page = await storage.listCrmLeads(list.id, undefined, undefined, pageSize, offset);
+          allLeads.push(...page);
+          if (page.length < pageSize) break;
+          offset += pageSize;
+        }
+      }
+
+      let filteredLeads = allLeads;
+      if (owner) filteredLeads = filteredLeads.filter(l => (l.owner || "") === owner);
+      if (industry) filteredLeads = filteredLeads.filter(l => (l.category || "") === industry);
+      if (city) filteredLeads = filteredLeads.filter(l => (l.city || "") === city);
+      if (zip) filteredLeads = filteredLeads.filter(l => (l.zip || "") === zip);
+
+      const matchingLeadIds = new Set(filteredLeads.map(l => l.id));
+      const leadMap = new Map(allLeads.map(l => [l.id, l]));
+
+      const hasLeadFilters = !!(list_name || owner || industry || city || county || zip);
+
+      let allAttempts: typeof callAttempts.$inferSelect[] = [];
+      let offset = 0;
+      const pageSize = 1000;
+      while (true) {
+        const page = await db.select().from(callAttempts)
+          .orderBy(desc(callAttempts.started_at))
+          .limit(pageSize).offset(offset);
+        allAttempts.push(...page);
+        if (page.length < pageSize) break;
+        offset += pageSize;
+      }
+
+      let filteredAttempts = allAttempts;
+
+      if (hasLeadFilters) {
+        filteredAttempts = filteredAttempts.filter(a => matchingLeadIds.has(a.lead_id));
+      }
+
+      if (start) {
+        const startDate = new Date(start);
+        filteredAttempts = filteredAttempts.filter(a => a.started_at && new Date(a.started_at) >= startDate);
+      }
+      if (end) {
+        const endDate = new Date(end);
+        endDate.setDate(endDate.getDate() + 1);
+        filteredAttempts = filteredAttempts.filter(a => a.started_at && new Date(a.started_at) < endDate);
+      }
+
+      const totalCalls = filteredAttempts.length;
+      const connectedCalls = filteredAttempts.filter(a =>
+        a.status === "connected" || (a.duration_sec && a.duration_sec > 0)
+      ).length;
+      const qualifiedCalls = filteredAttempts.filter(a =>
+        a.duration_sec && a.duration_sec >= 30
+      ).length;
+      const dncSignals = filteredAttempts.filter(a =>
+        a.disposition?.toLowerCase().includes("dnc") || a.disposition === "do_not_call"
+      ).length;
+
+      const byStatus: Record<string, number> = {};
+      filteredAttempts.forEach(a => {
+        const s = a.status || "unknown";
+        byStatus[s] = (byStatus[s] || 0) + 1;
+      });
+
+      const byEndedReason: Record<string, number> = {};
+      filteredAttempts.forEach(a => {
+        if (a.outcome_code) {
+          byEndedReason[a.outcome_code] = (byEndedReason[a.outcome_code] || 0) + 1;
+        }
+      });
+
+      const bucketFn = (d: Date): string => {
+        const iso = d.toISOString().split("T")[0];
+        if (cadence === "weekly") {
+          const weekNum = Math.ceil((d.getDate()) / 7);
+          return `${iso.slice(0, 4)}-W${String(weekNum).padStart(2, "0")}`;
+        }
+        if (cadence === "monthly") return iso.slice(0, 7);
+        return iso;
+      };
+
+      const seriesMap: Record<string, { calls: number; connected: number; qualified: number }> = {};
+      filteredAttempts.forEach(a => {
+        if (!a.started_at) return;
+        const bucket = bucketFn(new Date(a.started_at));
+        if (!seriesMap[bucket]) seriesMap[bucket] = { calls: 0, connected: 0, qualified: 0 };
+        seriesMap[bucket].calls++;
+        if (a.status === "connected" || (a.duration_sec && a.duration_sec > 0)) seriesMap[bucket].connected++;
+        if (a.duration_sec && a.duration_sec >= 30) seriesMap[bucket].qualified++;
+      });
+
+      const series = Object.entries(seriesMap)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([bucket, vals]) => ({ bucket, ...vals }));
+
+      const distinctOwners = [...new Set(allLeads.map(l => l.owner).filter(Boolean))].sort();
+      const distinctIndustries = [...new Set(allLeads.map(l => l.category).filter(Boolean))].sort();
+      const distinctCities = [...new Set(allLeads.map(l => l.city).filter(Boolean))].sort();
+      const distinctZips = [...new Set(allLeads.map(l => l.zip).filter(Boolean))].sort();
+      const distinctLists = lists.map(l => l.name).sort();
+
+      return res.json({
+        filters: { list_name, territory, owner, industry, city, county, zip, start, end, cadence: cadence || "daily" },
+        totals: { total_calls: totalCalls, connected_calls: connectedCalls, qualified_calls: qualifiedCalls, dnc_signals: dncSignals },
+        by_status: Object.entries(byStatus).map(([status, count]) => ({ status, count })).sort((a, b) => b.count - a.count),
+        by_ended_reason: Object.entries(byEndedReason).map(([reason, count]) => ({ ended_reason: reason, count })).sort((a, b) => b.count - a.count).slice(0, 12),
+        series,
+        dropdowns: { lists: distinctLists, owners: distinctOwners, industries: distinctIndustries, cities: distinctCities, zips: distinctZips },
+      });
+    } catch (err: any) {
+      console.error("Call analytics error:", err);
+      return res.status(500).json({ message: "Failed to load call analytics." });
     }
   });
 
@@ -1298,6 +1448,187 @@ export async function registerRoutes(
       });
     } catch (err: any) {
       return res.status(500).json({ ok: false, error: "Status check failed." });
+    }
+  });
+
+  // ==================== QUICK DIAL ====================
+
+  app.post("/api/dial", async (req, res) => {
+    try {
+      const {
+        phone, business_name, name, list_name, territory, owner, industry,
+        city, county, state, zip, notes, address
+      } = req.body;
+
+      const rawPhone = (phone || "").trim();
+      if (!rawPhone) return res.status(400).json({ ok: false, error: "Phone required" });
+
+      const normalized = normalizePhone(rawPhone);
+      if (!normalized.valid || !normalized.e164) {
+        return res.status(400).json({ ok: false, error: "Invalid phone number. Use E.164 (+16195551234) or a valid US number." });
+      }
+
+      const isDnc = await storage.isDnc(normalized.e164);
+      if (isDnc) return res.status(400).json({ ok: false, error: "Phone is on DNC list" });
+
+      const contactName = (business_name || name || "").trim() || `Quick Dial ${new Date().toLocaleTimeString()}`;
+      const listLabel = (list_name || "Quick Dialer").trim();
+
+      let listRow = (await storage.listLists()).find(l => l.name === listLabel);
+      if (!listRow) {
+        listRow = await storage.createList({ name: listLabel, source: "dialer", source_url: "", pages_planned: 1 });
+      }
+
+      const fp = makeFingerprint(contactName, normalized.e164);
+
+      let parsedCity = (city || "").trim();
+      let parsedState = (state || "").trim();
+      let parsedZip = (zip || "").trim();
+      if ((!parsedCity || !parsedState) && address) {
+        const match = (address as string).match(/([^,]+),\s*([A-Z]{2})\s*(\d{5})/);
+        if (match) {
+          parsedCity = parsedCity || match[1].trim();
+          parsedState = parsedState || match[2].trim();
+          parsedZip = parsedZip || match[3].trim();
+        }
+      }
+
+      const crmData: InsertCrmLead = {
+        list_id: listRow.id,
+        business_name: contactName,
+        phone_e164: normalized.e164,
+        phone_raw: rawPhone,
+        listing_url: "",
+        website: "",
+        address: (address || "").trim(),
+        city: parsedCity,
+        state: parsedState,
+        zip: parsedZip,
+        category: (industry || "").trim(),
+        tags: "[]",
+        fingerprint: fp,
+        enrichment_status: "none",
+        lead_status: "queued",
+        owner: (owner || "").trim() || null,
+        notes: (notes || "").trim() || null,
+      };
+
+      let lead;
+      try {
+        lead = await storage.upsertCrmLead(crmData);
+      } catch {
+        const existing = await storage.listCrmLeads(listRow.id, normalized.e164, undefined, 1, 0);
+        if (existing.length > 0) {
+          lead = existing[0];
+        } else {
+          throw new Error("Failed to create lead");
+        }
+      }
+
+      if (!isDemoMode()) {
+        if (!process.env.VAPI_ASSISTANT_ID?.trim()) {
+          return res.status(400).json({ ok: false, error: "VAPI_ASSISTANT_ID not configured", lead_id: lead.id });
+        }
+        if (!process.env.OUTBOUND_CALLER_ID?.trim()) {
+          return res.status(400).json({ ok: false, error: "OUTBOUND_CALLER_ID not configured", lead_id: lead.id });
+        }
+      }
+
+      const callResponse = await makeCall({
+        phoneNumber: normalized.e164,
+        metadata: {
+          lead_id: lead.id,
+          business: contactName,
+          industry: (industry || "").trim(),
+          list: listLabel,
+          territory: (territory || "").trim(),
+          owner: (owner || "").trim(),
+          city: parsedCity,
+          county: (county || "").trim(),
+          state: parsedState,
+          zip: parsedZip,
+        },
+      });
+
+      const attempt = await storage.createCallAttempt({
+        batch_id: 0,
+        lead_id: lead.id,
+        vapi_call_id: callResponse.id,
+        status: "initiated",
+        provider: "vapi",
+      });
+
+      await storage.updateCrmLead(lead.id, { lead_status: "calling" });
+
+      if (isDemoMode()) {
+        setTimeout(async () => {
+          try {
+            const outcome = simulateDemoOutcome();
+            await storage.updateCallAttempt(attempt.id, {
+              status: outcome.status,
+              ended_at: new Date(),
+              transcript: outcome.transcript,
+              outcome_code: outcome.status,
+              duration_sec: outcome.duration,
+              disposition: outcome.status,
+            });
+            await storage.updateCrmLead(lead.id, {
+              lead_status: outcome.status as any,
+              last_call_at: new Date(),
+              call_attempts: (lead.call_attempts || 0) + 1,
+            });
+          } catch (err) {
+            console.error("Demo dial error:", err);
+          }
+        }, 2000 + Math.random() * 3000);
+      }
+
+      return res.json({
+        ok: true,
+        lead_id: lead.id,
+        call_id: callResponse.id,
+        attempt_id: attempt.id,
+        status: "initiated",
+        demo: isDemoMode(),
+      });
+    } catch (err: any) {
+      console.error("Dial error:", err);
+      return res.status(500).json({ ok: false, error: err.message || "Dial failed" });
+    }
+  });
+
+  // ==================== DISPOSITION ====================
+
+  app.post("/api/disposition", async (req, res) => {
+    try {
+      const { lead_id, call_id, disposition, notes, follow_up_at, dnc } = req.body;
+      if (!lead_id) return res.status(400).json({ ok: false, error: "lead_id required" });
+      if (!disposition) return res.status(400).json({ ok: false, error: "disposition required" });
+
+      const lead = await storage.getCrmLead(Number(lead_id));
+      if (!lead) return res.status(404).json({ ok: false, error: "Lead not found" });
+
+      const updates: any = { lead_status: disposition };
+      if (notes) updates.notes = notes;
+      if (follow_up_at) updates.next_followup_at = new Date(follow_up_at);
+
+      if (dnc || disposition.toLowerCase() === "dnc" || disposition === "do_not_call") {
+        updates.lead_status = "do_not_call";
+        await storage.addDnc({ phone_e164: lead.phone_e164, reason: `Disposition: ${disposition}`, source: "manual" });
+      }
+
+      await storage.updateCrmLead(lead.id, updates);
+
+      if (call_id) {
+        const attempt = await storage.getCallAttemptByVapiId(String(call_id));
+        if (attempt) {
+          await storage.updateCallAttempt(attempt.id, { disposition, notes: notes || null });
+        }
+      }
+
+      return res.json({ ok: true });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err.message });
     }
   });
 

@@ -1,0 +1,273 @@
+import sqlite3
+from typing import Dict, List, Optional
+
+DB_PATH = "leads.db"
+
+
+def init_db():
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+
+    # Leads (one row per business/contact)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS leads (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        input_url TEXT,
+        final_url TEXT,
+        domain TEXT,
+
+        business_name TEXT,
+        industry TEXT,
+        phone TEXT,
+        phone_e164 TEXT,
+        emails TEXT,
+        address TEXT,
+
+        city TEXT,
+        county TEXT,
+        state TEXT,
+        zip TEXT,
+
+        list_name TEXT,
+        territory TEXT,
+        owner TEXT,
+
+        status TEXT DEFAULT 'new',     -- new/enriched/dnc/working/closed etc
+        dnc INTEGER DEFAULT 0,
+
+        socials TEXT,
+        confidence REAL,
+        notes TEXT,
+
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+
+    # Calls (one row per outbound call attempt)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS calls (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        call_id TEXT UNIQUE,           -- Vapi call id
+        lead_id INTEGER,
+
+        customer_number TEXT,
+        assistant_id TEXT,
+        phone_number_id TEXT,
+
+        list_name TEXT,
+        territory TEXT,
+        owner TEXT,
+        industry TEXT,
+        city TEXT,
+        county TEXT,
+        state TEXT,
+        zip TEXT,
+
+        status TEXT,                   -- queued/in-progress/ended/etc
+        ended_reason TEXT,
+        started_at TEXT,
+        ended_at TEXT,
+        duration_seconds INTEGER,
+
+        recording_url TEXT,
+        transcript TEXT,
+        summary TEXT,
+        structured_data TEXT,
+
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+        updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+
+        FOREIGN KEY(lead_id) REFERENCES leads(id)
+    )
+    """)
+
+    # Dispositions (manual or auto outcomes per call)
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS dispositions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        lead_id INTEGER,
+        call_id TEXT,
+
+        disposition TEXT,              -- interested/callback/not_interested/wrong_number/dnc/no_answer etc
+        notes TEXT,
+        follow_up_at TEXT,
+        dnc INTEGER DEFAULT 0,
+
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+
+        FOREIGN KEY(lead_id) REFERENCES leads(id)
+    )
+    """)
+
+    con.commit()
+    con.close()
+
+
+def _row_factory(con):
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def create_lead(row: Dict) -> int:
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+
+    cur.execute("""
+        INSERT INTO leads (
+            input_url, final_url, domain,
+            business_name, industry, phone, phone_e164,
+            emails, address, city, county, state, zip,
+            list_name, territory, owner,
+            status, dnc, socials, confidence, notes
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    """, (
+        row.get("input_url",""),
+        row.get("final_url",""),
+        row.get("domain",""),
+        row.get("business_name",""),
+        row.get("industry",""),
+        row.get("phone",""),
+        row.get("phone_e164",""),
+        row.get("emails",""),
+        row.get("address",""),
+        row.get("city",""),
+        row.get("county",""),
+        row.get("state",""),
+        row.get("zip",""),
+        row.get("list_name",""),
+        row.get("territory",""),
+        row.get("owner",""),
+        row.get("status","new"),
+        int(row.get("dnc",0)),
+        row.get("socials",""),
+        float(row.get("confidence",0.0)),
+        row.get("notes",""),
+    ))
+
+    lead_id = cur.lastrowid
+    con.commit()
+    con.close()
+    return int(lead_id)
+
+
+def update_lead(lead_id: int, patch: Dict):
+    if not patch:
+        return
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    keys = list(patch.keys())
+    set_clause = ", ".join([f"{k}=?" for k in keys] + ["updated_at=CURRENT_TIMESTAMP"])
+    values = [patch[k] for k in keys] + [lead_id]
+    cur.execute(f"UPDATE leads SET {set_clause} WHERE id=?", values)
+    con.commit()
+    con.close()
+
+
+def get_lead(lead_id: int) -> Optional[Dict]:
+    con = _row_factory(sqlite3.connect(DB_PATH))
+    cur = con.cursor()
+    cur.execute("SELECT * FROM leads WHERE id=?", (lead_id,))
+    r = cur.fetchone()
+    con.close()
+    return dict(r) if r else None
+
+
+def list_leads(q: str = "", limit: int = 200) -> List[Dict]:
+    con = _row_factory(sqlite3.connect(DB_PATH))
+    cur = con.cursor()
+    if q:
+        like = f"%{q}%"
+        cur.execute("""
+            SELECT * FROM leads
+            WHERE business_name LIKE ? OR industry LIKE ? OR phone LIKE ? OR city LIKE ? OR zip LIKE ? OR list_name LIKE ? OR owner LIKE ?
+            ORDER BY created_at DESC
+            LIMIT ?
+        """, (like, like, like, like, like, like, like, limit))
+    else:
+        cur.execute("""
+            SELECT * FROM leads
+            ORDER BY created_at DESC
+            LIMIT ?
+        """, (limit,))
+    rows = [dict(r) for r in cur.fetchall()]
+    con.close()
+    return rows
+
+
+def create_call_row(row: Dict):
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    cur.execute("""
+        INSERT OR IGNORE INTO calls (
+            call_id, lead_id, customer_number, assistant_id, phone_number_id,
+            list_name, territory, owner, industry, city, county, state, zip,
+            status
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    """, (
+        row.get("call_id"),
+        row.get("lead_id"),
+        row.get("customer_number"),
+        row.get("assistant_id"),
+        row.get("phone_number_id"),
+        row.get("list_name",""),
+        row.get("territory",""),
+        row.get("owner",""),
+        row.get("industry",""),
+        row.get("city",""),
+        row.get("county",""),
+        row.get("state",""),
+        row.get("zip",""),
+        row.get("status","queued"),
+    ))
+    con.commit()
+    con.close()
+
+
+def update_call_row(call_id: str, patch: Dict):
+    if not patch:
+        return
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    keys = list(patch.keys())
+    set_clause = ", ".join([f"{k}=?" for k in keys] + ["updated_at=CURRENT_TIMESTAMP"])
+    values = [patch[k] for k in keys] + [call_id]
+    cur.execute(f"UPDATE calls SET {set_clause} WHERE call_id=?", values)
+    con.commit()
+    con.close()
+
+
+def get_call_row(call_id: str) -> Optional[Dict]:
+    con = _row_factory(sqlite3.connect(DB_PATH))
+    cur = con.cursor()
+    cur.execute("SELECT * FROM calls WHERE call_id=?", (call_id,))
+    r = cur.fetchone()
+    con.close()
+    return dict(r) if r else None
+
+
+def list_calls(limit: int = 200) -> List[Dict]:
+    con = _row_factory(sqlite3.connect(DB_PATH))
+    cur = con.cursor()
+    cur.execute("SELECT * FROM calls ORDER BY created_at DESC LIMIT ?", (limit,))
+    rows = [dict(r) for r in cur.fetchall()]
+    con.close()
+    return rows
+
+
+def insert_disposition(row: Dict):
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    cur.execute("""
+        INSERT INTO dispositions (lead_id, call_id, disposition, notes, follow_up_at, dnc)
+        VALUES (?,?,?,?,?,?)
+    """, (
+        row.get("lead_id"),
+        row.get("call_id"),
+        row.get("disposition",""),
+        row.get("notes",""),
+        row.get("follow_up_at",""),
+        int(row.get("dnc",0)),
+    ))
+    con.commit()
+    con.close()

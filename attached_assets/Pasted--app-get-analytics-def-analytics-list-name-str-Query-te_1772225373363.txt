@@ -1,0 +1,134 @@
+@app.get("/analytics")
+def analytics(
+    list_name: str = Query(""),
+    territory: str = Query(""),
+    owner: str = Query(""),
+    industry: str = Query(""),
+    city: str = Query(""),
+    county: str = Query(""),
+    zipc: str = Query(""),
+    start: str = Query(""),     # YYYY-MM-DD
+    end: str = Query(""),       # YYYY-MM-DD
+    cadence: str = Query("daily")  # daily|weekly|monthly
+):
+    con = sqlite3.connect("leads.db")
+    con.row_factory = sqlite3.Row
+    cur = con.cursor()
+
+    where = []
+    params = []
+
+    def add_eq(field, value):
+        if value:
+            where.append(f"COALESCE({field},'') = ?")
+            params.append(value)
+
+    add_eq("list_name", list_name)
+    add_eq("territory", territory)
+    add_eq("owner", owner)
+    add_eq("industry", industry)
+    add_eq("city", city)
+    add_eq("county", county)
+    add_eq("zip", zipc)
+
+    if start:
+        where.append("date(created_at) >= date(?)")
+        params.append(start)
+    if end:
+        where.append("date(created_at) <= date(?)")
+        params.append(end)
+
+    where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+
+    if cadence == "weekly":
+        bucket = "strftime('%Y-W%W', created_at)"
+    elif cadence == "monthly":
+        bucket = "strftime('%Y-%m', created_at)"
+    else:
+        bucket = "date(created_at)"
+
+    # KPIs
+    cur.execute(f"""
+        SELECT
+            COUNT(*) as total_calls,
+            SUM(CASE WHEN started_at IS NOT NULL OR COALESCE(duration_seconds,0) > 0 THEN 1 ELSE 0 END) as connected_calls,
+            SUM(CASE WHEN COALESCE(duration_seconds,0) >= 30 THEN 1 ELSE 0 END) as qualified_calls,
+            SUM(CASE WHEN LOWER(COALESCE(ended_reason,'')) LIKE '%dnc%' OR LOWER(COALESCE(ended_reason,'')) LIKE '%do-not-call%' THEN 1 ELSE 0 END) as dnc_signals
+        FROM calls
+        {where_sql}
+    """, params)
+    totals = dict(cur.fetchone() or {})
+
+    # Status breakdown
+    cur.execute(f"""
+        SELECT COALESCE(status,'unknown') as status, COUNT(*) as count
+        FROM calls
+        {where_sql}
+        GROUP BY status
+        ORDER BY count DESC
+    """, params)
+    by_status = [dict(r) for r in cur.fetchall()]
+
+    # End reasons
+    if where_sql:
+        cur.execute(f"""
+            SELECT ended_reason, COUNT(*) as count
+            FROM calls
+            {where_sql} AND ended_reason IS NOT NULL AND ended_reason != ''
+            GROUP BY ended_reason
+            ORDER BY count DESC
+            LIMIT 12
+        """, params)
+    else:
+        cur.execute("""
+            SELECT ended_reason, COUNT(*) as count
+            FROM calls
+            WHERE ended_reason IS NOT NULL AND ended_reason != ''
+            GROUP BY ended_reason
+            ORDER BY count DESC
+            LIMIT 12
+        """)
+    by_ended_reason = [dict(r) for r in cur.fetchall()]
+
+    # Time series
+    cur.execute(f"""
+        SELECT {bucket} as bucket,
+               COUNT(*) as calls,
+               SUM(CASE WHEN started_at IS NOT NULL OR COALESCE(duration_seconds,0) > 0 THEN 1 ELSE 0 END) as connected,
+               SUM(CASE WHEN COALESCE(duration_seconds,0) >= 30 THEN 1 ELSE 0 END) as qualified
+        FROM calls
+        {where_sql}
+        GROUP BY bucket
+        ORDER BY bucket ASC
+    """, params)
+    series = [dict(r) for r in cur.fetchall()]
+
+    # Dropdown filter values (manager-friendly)
+    def distinct_values(field):
+        cur.execute(f"SELECT DISTINCT COALESCE({field},'') as v FROM leads WHERE COALESCE({field},'') != '' ORDER BY v ASC")
+        return [r["v"] for r in cur.fetchall()]
+
+    dropdowns = {
+        "lists": distinct_values("list_name"),
+        "territories": distinct_values("territory"),
+        "owners": distinct_values("owner"),
+        "industries": distinct_values("industry"),
+        "cities": distinct_values("city"),
+        "counties": distinct_values("county"),
+        "zips": distinct_values("zip"),
+    }
+
+    con.close()
+
+    return {
+        "filters": {
+            "list_name": list_name, "territory": territory, "owner": owner,
+            "industry": industry, "city": city, "county": county, "zip": zipc,
+            "start": start, "end": end, "cadence": cadence
+        },
+        "totals": totals,
+        "by_status": by_status,
+        "by_ended_reason": by_ended_reason,
+        "series": series,
+        "dropdowns": dropdowns,
+    }

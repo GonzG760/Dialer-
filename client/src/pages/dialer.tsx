@@ -5,23 +5,13 @@ import { useToast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Skeleton } from "@/components/ui/skeleton";
 import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Link } from "wouter";
 import {
-  Phone,
-  PhoneCall,
-  PhoneOff,
-  Loader2,
-  ArrowLeft,
-  CheckCircle2,
-  XCircle,
-  Clock,
-  User,
-  FileText,
-  Mic,
-  Activity,
-  Settings2,
+  Phone, PhoneCall, PhoneOff, Loader2, ArrowLeft, CheckCircle2,
+  XCircle, Clock, User, FileText, Mic, Activity, Settings2,
+  ChevronDown, MapPin
 } from "lucide-react";
 
 interface CallState {
@@ -79,6 +69,16 @@ export default function DialerPage() {
   const { toast } = useToast();
   const [phone, setPhone] = useState("");
   const [contactName, setContactName] = useState("");
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [listName, setListName] = useState("Quick Dialer");
+  const [territory, setTerritory] = useState("");
+  const [owner, setOwner] = useState("");
+  const [industry, setIndustry] = useState("");
+  const [city, setCity] = useState("");
+  const [county, setCounty] = useState("");
+  const [state, setState] = useState("");
+  const [zip, setZip] = useState("");
+  const [notes, setNotes] = useState("");
   const [activeCall, setActiveCall] = useState<CallState | null>(null);
   const [callHistory, setCallHistory] = useState<CallState[]>([]);
 
@@ -103,44 +103,16 @@ export default function DialerPage() {
     "busy", "do_not_call", "booked_meeting", "follow_up", "callback",
     "left_voicemail", "not_interested", "wrong_number"].includes(callStatus.status);
 
-  const createAndCallMutation = useMutation({
-    mutationFn: async (data: { phone: string; name: string }) => {
-      const ingestRes = await apiRequest("POST", "/api/ingest", {
-        leads: [{
-          business_name: data.name || `Test Call ${new Date().toLocaleTimeString()}`,
-          phone_primary: data.phone,
-        }],
-        list_name: "Quick Dialer",
-      });
-      if (!ingestRes.ok) {
-        const errData = await ingestRes.json().catch(() => ({}));
-        throw new Error(errData.message || "Failed to create lead");
-      }
-      const ingestData = await ingestRes.json();
-
-      if (!ingestData.inserted || ingestData.inserted.length === 0) {
-        if (ingestData.duplicates && ingestData.duplicates.length > 0) {
-          const dupLeadId = ingestData.duplicates[0].existing_id;
-          const callRes = await apiRequest("POST", "/api/vapi/call", {
-            lead_id: dupLeadId,
-          });
-          const callData = await callRes.json();
-          if (!callRes.ok) throw new Error(callData.message || "Call failed");
-          return { ...callData, lead_id: dupLeadId };
-        }
-        throw new Error(ingestData.errors?.[0] || "Failed to create lead");
-      }
-
-      const leadId = ingestData.inserted[0].id;
-
-      await apiRequest("PATCH", `/api/crm-leads/${leadId}`, { lead_status: "queued" });
-
-      const callRes = await apiRequest("POST", "/api/vapi/call", {
-        lead_id: leadId,
-      });
-      const callData = await callRes.json();
-      if (!callRes.ok) throw new Error(callData.message || "Call failed");
-      return { ...callData, lead_id: leadId };
+  const dialMutation = useMutation({
+    mutationFn: async (data: {
+      phone: string; business_name: string; list_name: string;
+      territory: string; owner: string; industry: string;
+      city: string; county: string; state: string; zip: string; notes: string;
+    }) => {
+      const res = await apiRequest("POST", "/api/dial", data);
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || json.message || "Dial failed");
+      return json;
     },
     onSuccess: (data) => {
       const newCall: CallState = {
@@ -152,17 +124,10 @@ export default function DialerPage() {
         name: contactName || phone,
       };
       setActiveCall(newCall);
-      toast({
-        title: "Call initiated",
-        description: `Calling ${contactName || phone}...`,
-      });
+      toast({ title: "Call initiated", description: `Calling ${contactName || phone}...` });
     },
     onError: (err: Error) => {
-      toast({
-        title: "Call failed",
-        description: err.message,
-        variant: "destructive",
-      });
+      toast({ title: "Call failed", description: err.message, variant: "destructive" });
     },
   });
 
@@ -171,7 +136,19 @@ export default function DialerPage() {
       toast({ title: "Phone required", description: "Enter a phone number to call.", variant: "destructive" });
       return;
     }
-    createAndCallMutation.mutate({ phone: phone.trim(), name: contactName.trim() });
+    dialMutation.mutate({
+      phone: phone.trim(),
+      business_name: contactName.trim(),
+      list_name: listName.trim() || "Quick Dialer",
+      territory: territory.trim(),
+      owner: owner.trim(),
+      industry: industry.trim(),
+      city: city.trim(),
+      county: county.trim(),
+      state: state.trim(),
+      zip: zip.trim(),
+      notes: notes.trim(),
+    });
   }
 
   function handleEndCall() {
@@ -279,38 +256,163 @@ export default function DialerPage() {
               </CardTitle>
             </CardHeader>
             <CardContent className="space-y-4">
-              <div>
-                <Label htmlFor="phone" className="text-sm font-medium">Phone Number</Label>
-                <Input
-                  id="phone"
-                  type="tel"
-                  placeholder="+1 (619) 555-1234 or (619) 555-1234"
-                  value={phone}
-                  onChange={(e) => setPhone(e.target.value)}
-                  className="mt-1"
-                  data-testid="input-phone"
-                />
-                <p className="text-xs text-muted-foreground mt-1">US numbers auto-format to E.164. Include country code for international.</p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <Label htmlFor="phone" className="text-sm font-medium">Phone Number</Label>
+                  <Input
+                    id="phone"
+                    type="tel"
+                    placeholder="+1 (619) 555-1234"
+                    value={phone}
+                    onChange={(e) => setPhone(e.target.value)}
+                    className="mt-1"
+                    data-testid="input-phone"
+                  />
+                </div>
+                <div>
+                  <Label htmlFor="name" className="text-sm font-medium">Business / Contact Name</Label>
+                  <Input
+                    id="name"
+                    placeholder="e.g. John Smith"
+                    value={contactName}
+                    onChange={(e) => setContactName(e.target.value)}
+                    className="mt-1"
+                    data-testid="input-contact-name"
+                  />
+                </div>
               </div>
-              <div>
-                <Label htmlFor="name" className="text-sm font-medium">Contact Name (optional)</Label>
-                <Input
-                  id="name"
-                  placeholder="e.g. John Smith"
-                  value={contactName}
-                  onChange={(e) => setContactName(e.target.value)}
-                  className="mt-1"
-                  data-testid="input-contact-name"
-                />
-              </div>
+
+              <button
+                type="button"
+                className="flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors"
+                onClick={() => setShowAdvanced(!showAdvanced)}
+                data-testid="button-toggle-advanced"
+              >
+                <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showAdvanced ? "rotate-180" : ""}`} />
+                {showAdvanced ? "Hide" : "Show"} advanced fields
+              </button>
+
+              {showAdvanced && (
+                <div className="space-y-3 p-4 rounded-xl border border-dashed border-slate-200 bg-slate-50/50 dark:bg-slate-900/50 dark:border-slate-700">
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <Label className="text-xs text-muted-foreground">List Name</Label>
+                      <Input
+                        value={listName}
+                        onChange={(e) => setListName(e.target.value)}
+                        placeholder="Quick Dialer"
+                        className="mt-1"
+                        data-testid="input-list-name"
+                      />
+                    </div>
+                    <div>
+                      <Label className="text-xs text-muted-foreground">Industry</Label>
+                      <Select value={industry} onValueChange={setIndustry}>
+                        <SelectTrigger className="mt-1" data-testid="select-industry">
+                          <SelectValue placeholder="Select..." />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="Electricians">Electricians</SelectItem>
+                          <SelectItem value="Plumbers">Plumbers</SelectItem>
+                          <SelectItem value="Roofers">Roofers</SelectItem>
+                          <SelectItem value="HVAC">HVAC</SelectItem>
+                          <SelectItem value="General Contractors">General Contractors</SelectItem>
+                          <SelectItem value="Other">Other</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <Label className="text-xs text-muted-foreground">Territory</Label>
+                      <Input
+                        value={territory}
+                        onChange={(e) => setTerritory(e.target.value)}
+                        placeholder="e.g. SoCal"
+                        className="mt-1"
+                        data-testid="input-territory"
+                      />
+                    </div>
+                    <div>
+                      <Label className="text-xs text-muted-foreground">Owner / Rep</Label>
+                      <Input
+                        value={owner}
+                        onChange={(e) => setOwner(e.target.value)}
+                        placeholder="e.g. Gabe"
+                        className="mt-1"
+                        data-testid="input-owner"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5 text-xs text-muted-foreground mt-1">
+                    <MapPin className="w-3.5 h-3.5" />
+                    Location
+                  </div>
+                  <div className="grid grid-cols-4 gap-3">
+                    <div>
+                      <Label className="text-xs text-muted-foreground">City</Label>
+                      <Input
+                        value={city}
+                        onChange={(e) => setCity(e.target.value)}
+                        placeholder="Vista"
+                        className="mt-1"
+                        data-testid="input-city"
+                      />
+                    </div>
+                    <div>
+                      <Label className="text-xs text-muted-foreground">County</Label>
+                      <Input
+                        value={county}
+                        onChange={(e) => setCounty(e.target.value)}
+                        placeholder="San Diego"
+                        className="mt-1"
+                        data-testid="input-county"
+                      />
+                    </div>
+                    <div>
+                      <Label className="text-xs text-muted-foreground">State</Label>
+                      <Input
+                        value={state}
+                        onChange={(e) => setState(e.target.value)}
+                        placeholder="CA"
+                        maxLength={2}
+                        className="mt-1"
+                        data-testid="input-state"
+                      />
+                    </div>
+                    <div>
+                      <Label className="text-xs text-muted-foreground">ZIP</Label>
+                      <Input
+                        value={zip}
+                        onChange={(e) => setZip(e.target.value)}
+                        placeholder="92081"
+                        maxLength={10}
+                        className="mt-1"
+                        data-testid="input-zip"
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <Label className="text-xs text-muted-foreground">Notes</Label>
+                    <Input
+                      value={notes}
+                      onChange={(e) => setNotes(e.target.value)}
+                      placeholder="Optional call notes..."
+                      className="mt-1"
+                      data-testid="input-notes"
+                    />
+                  </div>
+                </div>
+              )}
+
               <Button
                 onClick={handleCall}
-                disabled={createAndCallMutation.isPending || !phone.trim()}
+                disabled={dialMutation.isPending || !phone.trim()}
                 className="w-full"
                 size="lg"
                 data-testid="button-call"
               >
-                {createAndCallMutation.isPending ? (
+                {dialMutation.isPending ? (
                   <>
                     <Loader2 className="w-4 h-4 mr-2 animate-spin" />
                     Initiating Call...

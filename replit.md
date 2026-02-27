@@ -100,7 +100,11 @@ A full-stack lead enrichment tool with CRM and VAPI dialer integration. Features
 - `GET /api/vapi/diagnostics` - Full VAPI diagnostics (validates API key, lists assistants/phone counts)
 - `GET /api/vapi/list_ids` - List all VAPI assistants and phone numbers (for setup)
 - `GET /api/vapi/call_status?call_id=&attempt_id=` - Poll individual call status, transcript, recording, disposition
-- `GET /api/call_analytics` - Real call analytics derived from call_attempts (total, connected, connect_rate, duration, status/outcome breakdown)
+- `GET /api/call_analytics?list_name=&owner=&industry=&city=&zip=&start=&end=&cadence=` - Rich call analytics with filters (totals, by_status, by_ended_reason, time series, dropdown values for filters)
+
+### Quick Dial
+- `POST /api/dial` - Unified endpoint: creates lead + places call in one request. Accepts phone, business_name, list_name, territory, owner, industry, city, county, state, zip, notes. DNC enforcement.
+- `POST /api/disposition` - Set call disposition with DNC enforcement. Accepts lead_id, call_id, disposition, notes, follow_up_at, dnc flag.
 
 ### Campaigns
 - `GET /api/campaigns` - List all campaigns

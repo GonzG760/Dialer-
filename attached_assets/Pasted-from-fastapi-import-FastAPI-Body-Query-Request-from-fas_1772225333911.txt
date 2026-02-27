@@ -1,0 +1,68 @@
+from fastapi import FastAPI, Body, Query, Request
+from fastapi.responses import JSONResponse
+import os
+import json
+import sqlite3
+
+from db import init_db, create_lead, get_lead, list_leads, create_call_row, update_call_row, get_call_row, list_calls, insert_disposition, update_lead
+from utils import to_e164, parse_city_state_zip
+from vapi_client import create_outbound_call
+
+app = FastAPI()
+
+@app.on_event("startup")
+def startup():
+    init_db()
+
+
+def _env(name: str) -> str:
+    return (os.getenv(name) or "").strip()
+
+
+@app.post("/leads")
+def api_create_lead(payload: dict = Body(...)):
+    """
+    Creates a lead for quick dialer or imports.
+    Expected minimal: phone, business_name optional
+    """
+    try:
+        phone = (payload.get("phone") or "").strip()
+        phone_e164 = phone if phone.startswith("+") else to_e164(phone)
+        if not phone_e164:
+            return JSONResponse({"ok": False, "error": "Invalid phone"}, status_code=400)
+
+        address = payload.get("address","") or ""
+        city = payload.get("city","") or ""
+        state = payload.get("state","") or ""
+        zipc = payload.get("zip","") or ""
+        if (not city or not state or not zipc) and address:
+            c, s, z = parse_city_state_zip(address)
+            city = city or c
+            state = state or s
+            zipc = zipc or z
+
+        row = {
+            "business_name": payload.get("business_name","") or payload.get("name","") or "",
+            "industry": payload.get("industry","") or "",
+            "phone": phone,
+            "phone_e164": phone_e164,
+            "emails": payload.get("emails","") or "",
+            "address": address,
+            "city": city,
+            "county": payload.get("county","") or "",
+            "state": state,
+            "zip": zipc,
+            "list_name": payload.get("list_name","") or "",
+            "territory": payload.get("territory","") or "",
+            "owner": payload.get("owner","") or "",
+            "status": payload.get("status","new") or "new",
+            "dnc": int(payload.get("dnc",0) or 0),
+            "notes": payload.get("notes","") or "",
+            "confidence": float(payload.get("confidence",0.0) or 0.0),
+            "socials": payload.get("socials","") or "",
+        }
+
+        lead_id = create_lead(row)
+        return {"ok": True, "lead_id": lead_id, "lead": get_lead(lead_id)}
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
