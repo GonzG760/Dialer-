@@ -1,0 +1,128 @@
+Perfect — this screenshot finally tells us exactly what’s wrong:
+
+✅ Your backend is now surfacing the real error:
+VAPI_ASSISTANT_ID not configured
+
+So the issue is not Vapi “calling” logic. It’s configuration:
+	•	Your Replit app is expecting an env var named VAPI_ASSISTANT_ID
+	•	It’s either missing, blank, or your code is still referencing VAPI_ASSISTANT_ID but you saved it under a different name (like VAPI_ASSISTANT, ASSISTANT_ID, etc.)
+
+Let’s fix it cleanly and permanently.
+
+⸻
+
+1) Fix: Add required secrets in Replit
+
+Go to Replit → Secrets (Environment Variables) and add:
+	•	VAPI_API_KEY = your Vapi private key
+	•	VAPI_ASSISTANT_ID = the assistant ID (looks like asst_... or similar)
+	•	VAPI_PHONE_NUMBER_ID = the phone number ID (looks like pn_... or similar)
+
+If you don’t know the IDs, use the endpoint below to list them.
+
+⸻
+
+2) Add a “diagnostics” endpoint to list assistants + phone numbers
+
+Paste this into main.py so you can pull IDs directly (no guessing):
+
+from fastapi.responses import JSONResponse
+import os
+from vapi_client import vapi_get
+
+def _env(name: str) -> str:
+    return (os.getenv(name) or "").strip()
+
+@app.get("/vapi/list_ids")
+async def vapi_list_ids():
+    api_key_present = bool(_env("VAPI_API_KEY"))
+    if not api_key_present:
+        return JSONResponse({"ok": False, "error": "Missing VAPI_API_KEY in env vars"}, status_code=400)
+
+    try:
+        assistants = await vapi_get("/assistant")
+        phone_numbers = await vapi_get("/phone-number")
+
+        # return compact lists so you can copy/paste IDs
+        assistant_list = []
+        if isinstance(assistants, list):
+            for a in assistants[:50]:
+                assistant_list.append({
+                    "id": a.get("id"),
+                    "name": a.get("name"),
+                })
+
+        phone_list = []
+        if isinstance(phone_numbers, list):
+            for p in phone_numbers[:50]:
+                phone_list.append({
+                    "id": p.get("id"),
+                    "number": p.get("number"),
+                    "name": p.get("name"),
+                })
+
+        return JSONResponse({
+            "ok": True,
+            "assistants": assistant_list,
+            "phoneNumbers": phone_list,
+            "note": "Copy an assistant id into VAPI_ASSISTANT_ID and a phone-number id into VAPI_PHONE_NUMBER_ID in Replit Secrets."
+        })
+    except Exception as e:
+        return JSONResponse({"ok": False, "error": str(e)}, status_code=500)
+
+Now you can visit:
+	•	GET /vapi/list_ids
+
+and it will show you your assistant IDs and phone number IDs.
+
+⸻
+
+3) Make your backend fail FAST with clear messages (so no more guessing)
+
+In your /vapi/call endpoint, add this check at the top:
+
+assistant_id = _env("VAPI_ASSISTANT_ID")
+phone_number_id = _env("VAPI_PHONE_NUMBER_ID")
+if not assistant_id:
+    return JSONResponse({"ok": False, "error": "VAPI_ASSISTANT_ID not configured in Replit Secrets"}, status_code=400)
+if not phone_number_id:
+    return JSONResponse({"ok": False, "error": "VAPI_PHONE_NUMBER_ID not configured in Replit Secrets"}, status_code=400)
+
+This prevents your UI from getting vague 500s and instead gives a direct action item.
+
+⸻
+
+4) Replit Prompt to fix the issue (copy/paste)
+
+You are debugging outbound calling through Vapi. The UI shows:
+“VAPI_ASSISTANT_ID not configured”
+
+Fix requirements:
+1 Ensure the backend reads env vars EXACTLY named:
+VAPI_API_KEY
+VAPI_ASSISTANT_ID
+VAPI_PHONE_NUMBER_ID
+2 Add GET /vapi/list_ids that calls Vapi:
+GET /assistant and GET /phone-number
+Return a compact list of objects {id,name} and {id,number,name}
+3 Update POST /vapi/call to fail fast with 400 if any env var is missing, returning a clear JSON error.
+4 Ensure POST /vapi/call uses POST https://api.vapi.ai/call with assistantId, phoneNumberId, customer.number.
+5 Update UI to display the error body in the toast so configuration issues are obvious.
+
+Verification:
+	•	When VAPI_ASSISTANT_ID is missing, return 400 with message “VAPI_ASSISTANT_ID not configured”.
+	•	After setting IDs, /vapi/call returns ok:true and Vapi call object.
+
+⸻
+
+Quick win path (do this in order)
+	1.	Add VAPI_API_KEY secret
+	2.	Restart repl
+	3.	Hit /vapi/list_ids → copy assistant id + phone number id
+	4.	Add VAPI_ASSISTANT_ID + VAPI_PHONE_NUMBER_ID secrets
+	5.	Restart repl
+	6.	Try “Call Now” again
+
+⸻
+
+If you paste the output of /vapi/list_ids (just the assistant + phone-number IDs), I’ll tell you exactly which ones to use and what to set them to.

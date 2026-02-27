@@ -825,6 +825,15 @@ export async function registerRoutes(
 
   app.post("/api/vapi/call", async (req, res) => {
     try {
+      if (!isDemoMode()) {
+        if (!process.env.VAPI_ASSISTANT_ID?.trim()) {
+          return res.status(400).json({ ok: false, message: "VAPI_ASSISTANT_ID not configured in Replit Secrets. Visit /api/vapi/list_ids to find your ID." });
+        }
+        if (!process.env.OUTBOUND_CALLER_ID?.trim()) {
+          return res.status(400).json({ ok: false, message: "OUTBOUND_CALLER_ID (phone number ID) not configured in Replit Secrets. Visit /api/vapi/list_ids to find your ID." });
+        }
+      }
+
       const { lead_id, batch_id } = req.body;
       if (!lead_id) return res.status(400).json({ message: "lead_id required" });
 
@@ -909,6 +918,34 @@ export async function registerRoutes(
     try {
       const diag = await getVapiDiagnostics();
       return res.status(diag.ok ? 200 : 400).json(diag);
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: err.message });
+    }
+  });
+
+  app.get("/api/vapi/list_ids", async (_req, res) => {
+    if (!process.env.VAPI_API_KEY) {
+      return res.status(400).json({ ok: false, error: "Missing VAPI_API_KEY in env vars" });
+    }
+    try {
+      const { vapiGet } = await import("./vapi");
+      const assistants = await vapiGet("/assistant");
+      const phoneNumbers = await vapiGet("/phone-number");
+
+      const assistantList = Array.isArray(assistants)
+        ? assistants.slice(0, 50).map((a: any) => ({ id: a.id, name: a.name }))
+        : [];
+
+      const phoneList = Array.isArray(phoneNumbers)
+        ? phoneNumbers.slice(0, 50).map((p: any) => ({ id: p.id, number: p.number, name: p.name }))
+        : [];
+
+      return res.json({
+        ok: true,
+        assistants: assistantList,
+        phoneNumbers: phoneList,
+        note: "Copy an assistant id into VAPI_ASSISTANT_ID and a phone-number id into OUTBOUND_CALLER_ID in Replit Secrets.",
+      });
     } catch (err: any) {
       return res.status(500).json({ ok: false, error: err.message });
     }
