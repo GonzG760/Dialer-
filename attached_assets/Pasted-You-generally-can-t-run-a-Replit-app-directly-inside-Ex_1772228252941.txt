@@ -1,0 +1,113 @@
+You generally can’t run a Replit “app” directly inside Expo Go unless your Replit project is acting as a backend API (FastAPI/Node) and you’re running the Expo React Native app locally (or hosted) that talks to it.
+
+Expo Go is a runtime for React Native bundles (Metro) — it won’t load a random Replit web app the way a browser does.
+
+Here are the 3 workable setups, from simplest to most “real”:
+
+⸻
+
+1) Replit = Backend API, Expo Go = Mobile client (recommended)
+
+Use Replit for FastAPI/Node, expose endpoints like:
+	•	https://your-repl.repl.co/leads
+	•	https://your-repl.repl.co/dial
+	•	https://your-repl.repl.co/analytics
+
+Then in Expo (React Native), call those endpoints with fetch.
+
+Example (Expo)
+
+const BASE_URL = "https://your-repl.repl.co";
+
+async function dial(payload) {
+  const res = await fetch(`${BASE_URL}/dial`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  return await res.json();
+}
+
+Key requirement
+
+Your Replit server must:
+	•	listen on 0.0.0.0
+	•	use the port Replit provides (usually process.env.PORT in Node or Replit’s port config)
+
+⸻
+
+2) If your Replit project is a web frontend (React/Vite/Next)
+
+Expo Go cannot run web bundles. Options:
+	•	Open it in mobile Safari/Chrome (as a normal website), or
+	•	Convert to Expo Web and host the web build (still not “Expo Go”), or
+	•	Rewrite UI as React Native.
+
+If you just want “mobile access,” easiest is: open the Replit URL in a phone browser and add to Home Screen (PWA-ish).
+
+⸻
+
+3) Use Expo Development Build (not Expo Go) to load custom native modules
+
+If you need:
+	•	background tasks
+	•	VoIP integrations
+	•	deeper telephony
+
+Then you’ll need an Expo dev build (or bare React Native). Expo Go won’t support many native modules.
+
+⸻
+
+Step-by-step: connect Expo Go to your Replit backend
+
+Step 1 — Confirm your Replit URL works
+
+Open your endpoint on your laptop:
+	•	https://your-repl.repl.co/health (you can create this)
+
+Add this FastAPI route:
+
+@app.get("/health")
+def health():
+    return {"ok": True}
+
+Step 2 — Enable CORS (FastAPI)
+
+If you’ll call it from a mobile app:
+
+from fastapi.middleware.cors import CORSMiddleware
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+Step 3 — Use HTTPS Replit URL in Expo
+
+In Expo, never use http://localhost unless it’s your machine running the API.
+
+⸻
+
+Common gotchas
+
+✅ Use https:// not http://
+✅ Make sure your Replit app is public and running
+✅ CORS enabled if needed
+✅ Don’t hardcode local IP unless you’re running backend locally
+✅ If your Replit uses secrets (API keys), keep calls server-side (good)
+
+⸻
+
+If you tell me which one you’re trying to do, I’ll give you exact steps
+	1.	Is your Replit project FastAPI/Node backend (API endpoints), or a web UI?
+	2.	Do you want Expo Go just to hit the API, or do you want the entire UI in a native app?
+
+If it’s just to hit your dialer backend, I’ll generate a clean Expo starter screen (login-free) with:
+	•	Quick Dial form
+	•	Lead list
+	•	Lead detail
+	•	Call status polling
+	•	Analytics tab
