@@ -1,0 +1,367 @@
+import json
+import re
+import asyncio
+from typing import Dict, List, Tuple
+from urllib.parse import urlparse
+
+import httpx
+from bs4 import BeautifulSoup
+from rapidfuzz import fuzz
+
+from utils import (
+    normalize_url, root_origin, get_registered_domain, safe_join,
+    extract_emails, phone_candidates, validate_phone,
+    extract_social_links, compact_whitespace
+)
+
+UA = {"User-Agent": "LeadEnricher/1.0 (Respect robots.txt; low volume)"}
+
+# Pages to try (in order). “Sitemap-lite” discovery below adds more.
+COMMON_PATHS = [
+    "/", "/contact", "/contact-us", "/about", "/about-us",
+    "/locations", "/location", "/team", "/our-team", "/services", "/service"
+]
+
+# Simple mapping from schema types / keywords to an “industry”
+TYPE_MAP = {
+    "Dentist": "Dental",
+    "Physician": "Medical",
+    "Chiropractor": "Chiropractic",
+    "Plumber": "Home Services - Plumbing",
+    "Electrician": "Home Services - Electrical",
+    "RoofingContractor": "Home Services - Roofing",
+    "HVACBusiness": "Home Services - HVAC",
+    "GeneralContractor": "Home Services - General Contractor",
+    "RealEstateAgent": "Real Estate",
+    "Attorney": "Legal",
+    "LegalService": "Legal",
+    "AccountingService": "Accounting",
+    "Restaurant": "Restaurant",
+    "AutoRepair": "Automotive",
+    "LocalBusiness": "Local Business",
+    "ProfessionalService": "Professional Services",
+    "Organization": "Organization",
+}
+
+INDUSTRY_HINTS = [
+    ("roof", "Home Services - Roofing"),
+    ("plumb", "Home Services - Plumbing"),
+    ("hvac", "Home Services - HVAC"),
+    ("air conditioning", "Home Services - HVAC"),
+    ("electric", "Home Services - Electrical"),
+    ("dent", "Dental"),
+    ("orthodont", "Dental"),
+    ("chiropr", "Chiropractic"),
+    ("physical therapy", "Medical"),
+    ("attorney", "Legal"),
+    ("law firm", "Legal"),
+    ("account", "Accounting"),
+    ("restaurant", "Restaurant"),
+    ("real estate", "Real Estate"),
+    ("property management", "Real Estate - Property Management"),
+    ("med spa", "Medical - Med Spa"),
+    ("spa", "Wellness"),
+    ("salon", "Beauty"),
+]
+
+ADDRESS_KEYS = ["streetAddress", "addressLocality", "addressRegion", "postalCode"]
+
+def parse_jsonld(soup: BeautifulSoup) -> List[Dict]:
+    objs = []
+    for tag in soup.find_all("script", type="application/ld+json"):
+        raw = (tag.string or "").strip()
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict) and "@graph" in data and isinstance(data["@graph"], list):
+                objs.extend([x for x in data["@graph"] if isinstance(x, dict)])
+            elif isinstance(data, dict):
+                objs.append(data)
+            elif isinstance(data, list):
+                objs.extend([x for x in data if isinstance(x, dict)])
+        except Exception:
+            continue
+    return objs
+
+def best_name(soup: BeautifulSoup, jsonld: List[Dict]) -> Tuple[str, float]:
+    # JSON-LD
+    for obj in jsonld:
+        name = obj.get("name")
+        if isinstance(name, str) and len(name.strip()) > 1:
+            return name.strip(), 0.95
+
+    # OG
+    og = soup.find("meta", property="og:site_name")
+    if og and og.get("content"):
+        return compact_whitespace(og["content"]), 0.75
+
+    # title
+    if soup.title and soup.title.string:
+        t = soup.title.string.strip()
+        if t:
+            base = t.split("|")[0].split("—")[0].split("-")[0].strip()
+            if base:
+                return base, 0.6
+
+    # H1
+    h1 = soup.find("h1")
+    if h1:
+        text = h1.get_text(" ", strip=True)
+        if text:
+            return compact_whitespace(text), 0.55
+
+    return "", 0.0
+
+def best_phone(html: str, jsonld: List[Dict]) -> Tuple[str, float]:
+    # JSON-LD sometimes includes telephone
+    for obj in jsonld:
+        tel = obj.get("telephone") or obj.get("phone")
+        if isinstance(tel, str) and tel.strip():
+            p = validate_phone([tel])
+            if p:
+                return p, 0.95
+
+    cands = phone_candidates(html)
+    p = validate_phone(cands)
+    if p:
+        # higher confidence if there was a tel: link present
+        conf = 0.85 if "tel:" in (html.lower()) else 0.75
+        return p, conf
+    return "", 0.0
+
+def best_address(jsonld: List[Dict]) -> Tuple[str, float]:
+    for obj in jsonld:
+        addr = obj.get("address")
+        if isinstance(addr, dict):
+            parts = []
+            for k in ADDRESS_KEYS:
+                v = addr.get(k)
+                if isinstance(v, str) and v.strip():
+                    parts.append(v.strip())
+            if parts:
+                return ", ".join(parts), 0.9
+        if isinstance(addr, str) and addr.strip():
+            return compact_whitespace(addr), 0.7
+    return "", 0.0
+
+def best_industry(jsonld: List[Dict], soup: BeautifulSoup) -> Tuple[str, float]:
+    # Use schema @type
+    for obj in jsonld:
+        t = obj.get("@type")
+        # list -> pick most specific
+        if isinstance(t, list):
+            t2 = [x for x in t if x not in ("Organization", "LocalBusiness", "ProfessionalService")]
+            t = t2[0] if t2 else (t[0] if t else None)
+        if isinstance(t, str) and t:
+            if t in TYPE_MAP:
+                return TYPE_MAP[t], 0.9
+            if t not in ("WebSite", "WebPage"):
+                return t, 0.75
+
+        cat = obj.get("category")
+        if isinstance(cat, str) and cat.strip():
+            return compact_whitespace(cat), 0.7
+
+    # Meta description heuristic
+    desc = soup.find("meta", attrs={"name": "description"})
+    text = (desc.get("content") if desc else "") or ""
+    text_l = text.lower()
+    for k, v in INDUSTRY_HINTS:
+        if k in text_l:
+            return v, 0.55
+
+    # Nav/services keyword heuristic (very light)
+    page_text = soup.get_text(" ", strip=True).lower()
+    for k, v in INDUSTRY_HINTS:
+        if k in page_text:
+            return v, 0.45
+
+    return "", 0.0
+
+def extract_links(soup: BeautifulSoup, base: str) -> List[str]:
+    links = []
+    for a in soup.find_all("a", href=True):
+        href = a.get("href", "").strip()
+        if not href:
+            continue
+        # normalize relative
+        if href.startswith("/"):
+            href = safe_join(base, href)
+        links.append(href)
+    return list(dict.fromkeys(links))
+
+def discover_extra_pages(links: List[str], origin: str) -> List[str]:
+    # Add likely contact-ish pages found in links
+    wanted = []
+    patterns = [
+        "contact", "about", "team", "location", "locations", "services",
+        "support", "get-in-touch", "book", "appointment", "schedule"
+    ]
+    for href in links:
+        try:
+            p = urlparse(href)
+            if not p.netloc:
+                continue
+            if (p.scheme + "://" + p.netloc) != origin:
+                continue
+            path = (p.path or "").lower()
+            if any(x in path for x in patterns):
+                wanted.append(href)
+        except Exception:
+            continue
+    return list(dict.fromkeys(wanted))[:10]
+
+async def fetch(client: httpx.AsyncClient, url: str) -> Tuple[str, str]:
+    try:
+        r = await client.get(url, headers=UA, timeout=18, follow_redirects=True)
+        ct = (r.headers.get("content-type") or "").lower()
+        if "text/html" not in ct:
+            return str(r.url), ""
+        return str(r.url), r.text[:300000]
+    except Exception:
+        return url, ""
+
+def score_conf(parts: Dict[str, float]) -> float:
+    # weighted confidence
+    return round(
+        min(1.0,
+            parts.get("name",0)*0.35 +
+            parts.get("phone",0)*0.35 +
+            parts.get("industry",0)*0.20 +
+            parts.get("address",0)*0.10
+        ),
+        3
+    )
+
+async def enrich_one(input_url: str, default_region="US") -> Dict:
+    input_url = normalize_url(input_url)
+    origin = root_origin(input_url)
+    domain = get_registered_domain(input_url)
+
+    notes = []
+    async with httpx.AsyncClient() as client:
+        # fetch homepage first
+        final_home_url, home_html = await fetch(client, input_url)
+        if not home_html:
+            return {
+                "input_url": input_url,
+                "final_url": final_home_url,
+                "domain": domain,
+                "business_name": "",
+                "industry": "",
+                "phone": "",
+                "emails": "",
+                "address": "",
+                "socials": "",
+                "confidence": 0.0,
+                "notes": "Failed to fetch HTML or not HTML"
+            }
+
+        soup = BeautifulSoup(home_html, "lxml")
+        jsonld = parse_jsonld(soup)
+        links = extract_links(soup, origin)
+        socials = extract_social_links(links)
+
+        name, n_conf = best_name(soup, jsonld)
+        phone, p_conf = best_phone(home_html, jsonld)
+        industry, i_conf = best_industry(jsonld, soup)
+        address, a_conf = best_address(jsonld)
+        emails = extract_emails(home_html)
+
+        # If we’re missing phone/industry/name, crawl a few likely pages
+        extra_pages = []
+        # common paths
+        for p in COMMON_PATHS:
+            extra_pages.append(safe_join(origin, p))
+        # smart discovery
+        extra_pages.extend(discover_extra_pages(links, origin))
+        extra_pages = list(dict.fromkeys(extra_pages))
+
+        # avoid refetching same page
+        extra_pages = [u for u in extra_pages if u != final_home_url][:12]
+
+        sem = asyncio.Semaphore(6)
+
+        async def fetch_and_extract(u: str):
+            async with sem:
+                fu, html = await fetch(client, u)
+                return fu, html
+
+        fetched = await asyncio.gather(*[fetch_and_extract(u) for u in extra_pages])
+
+        for fu, html in fetched:
+            if not html:
+                continue
+            s2 = BeautifulSoup(html, "lxml")
+            j2 = parse_jsonld(s2)
+
+            if not name:
+                name2, c2 = best_name(s2, j2)
+                if name2:
+                    name, n_conf = name2, max(n_conf, c2)
+                    notes.append(f"name from {fu}")
+
+            if not phone:
+                ph2, c2 = best_phone(html, j2)
+                if ph2:
+                    phone, p_conf = ph2, max(p_conf, c2)
+                    notes.append(f"phone from {fu}")
+
+            if not industry:
+                ind2, c2 = best_industry(j2, s2)
+                if ind2:
+                    industry, i_conf = ind2, max(i_conf, c2)
+                    notes.append(f"industry from {fu}")
+
+            if not address:
+                ad2, c2 = best_address(j2)
+                if ad2:
+                    address, a_conf = ad2, max(a_conf, c2)
+
+            if len(emails) < 3:
+                emails = list(dict.fromkeys(emails + extract_emails(html)))
+
+            # stop early if we have main fields
+            if name and phone and industry:
+                break
+
+        # If industry still empty, try a last-resort: infer from title vs keywords
+        if not industry and name:
+            title = (soup.title.string if soup.title and soup.title.string else "") or ""
+            blob = (title + " " + soup.get_text(" ", strip=True))[:6000].lower()
+            for k, v in INDUSTRY_HINTS:
+                if k in blob:
+                    industry, i_conf = v, max(i_conf, 0.35)
+                    notes.append("industry inferred from page text")
+                    break
+
+        # extra sanity: avoid "Home" or overly generic name
+        if name and fuzz.ratio(name.lower(), "home") > 90:
+            name = ""
+
+        confidence = score_conf({"name": n_conf, "phone": p_conf, "industry": i_conf, "address": a_conf})
+
+        return {
+            "input_url": input_url,
+            "final_url": final_home_url,
+            "domain": domain,
+            "business_name": name,
+            "industry": industry,
+            "phone": phone,
+            "emails": ", ".join(emails[:10]),
+            "address": address,
+            "socials": json.dumps(socials),
+            "confidence": confidence,
+            "notes": "; ".join(notes)[:500]
+        }
+
+async def enrich_many(urls: List[str], concurrency: int = 5) -> List[Dict]:
+    sem = asyncio.Semaphore(concurrency)
+
+    async def run_one(u):
+        async with sem:
+            return await enrich_one(u)
+
+    tasks = [run_one(u) for u in urls if u.strip()]
+    return await asyncio.gather(*tasks)

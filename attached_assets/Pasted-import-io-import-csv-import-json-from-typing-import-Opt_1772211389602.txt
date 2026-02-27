@@ -1,0 +1,164 @@
+import io
+import csv
+import json
+from typing import Optional, List
+
+from fastapi import FastAPI, Form, Query
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+
+from db import init_db, upsert_lead, list_leads
+from scraper import enrich_one, enrich_many
+from utils import normalize_url
+
+app = FastAPI()
+
+@app.on_event("startup")
+def startup():
+    init_db()
+
+def page_template(body: str) -> str:
+    return f"""
+    <html>
+      <head>
+        <title>Lead Enricher</title>
+        <style>
+          body {{ font-family: Arial; max-width: 1100px; margin: 30px auto; padding: 0 16px; }}
+          textarea, input {{ width: 100%; padding: 10px; margin: 6px 0 14px; }}
+          button {{ padding: 10px 14px; cursor: pointer; }}
+          table {{ border-collapse: collapse; width: 100%; }}
+          th, td {{ border: 1px solid #ddd; padding: 8px; font-size: 13px; vertical-align: top; }}
+          th {{ background: #f4f4f4; }}
+          .row {{ display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }}
+          .muted {{ color: #666; font-size: 13px; }}
+          a {{ text-decoration: none; }}
+        </style>
+      </head>
+      <body>
+        <h2>Lead Enricher (ZoomInfo-style workflow for websites)</h2>
+        <p class="muted">Paste URLs → extract Business Name, Industry, Phone (plus emails/socials/address) → store → export.</p>
+        {body}
+      </body>
+    </html>
+    """
+
+@app.get("/", response_class=HTMLResponse)
+def home(q: Optional[str] = None):
+    leads = list_leads(q=q, limit=200)
+    rows = ""
+    for r in leads:
+        socials = ""
+        try:
+            socials = ", ".join([f"{k}:{v}" for k,v in json.loads(r.get("socials") or "{}").items()])
+        except Exception:
+            socials = r.get("socials") or ""
+        rows += f"""
+          <tr>
+            <td>{r.get("business_name","")}</td>
+            <td>{r.get("industry","")}</td>
+            <td>{r.get("phone","")}</td>
+            <td>{r.get("emails","")}</td>
+            <td>{socials}</td>
+            <td>{r.get("domain","")}</td>
+            <td>{r.get("confidence","")}</td>
+          </tr>
+        """
+
+    body = f"""
+    <div class="row">
+      <div>
+        <h3>Single URL</h3>
+        <form method="post" action="/enrich_one">
+          <input name="url" placeholder="https://example.com" />
+          <button type="submit">Enrich & Save</button>
+        </form>
+      </div>
+      <div>
+        <h3>Bulk URLs</h3>
+        <form method="post" action="/enrich_bulk">
+          <textarea name="urls" rows="8" placeholder="Paste one URL per line"></textarea>
+          <div class="row">
+            <div>
+              <label class="muted">Concurrency (3–8 recommended)</label>
+              <input name="concurrency" value="5" />
+            </div>
+            <div>
+              <label class="muted">Save to DB</label><br/>
+              <input type="checkbox" name="save" checked />
+            </div>
+          </div>
+          <button type="submit">Enrich Bulk</button>
+        </form>
+      </div>
+    </div>
+
+    <hr/>
+
+    <div class="row">
+      <div>
+        <h3>Search Leads</h3>
+        <form method="get" action="/">
+          <input name="q" value="{q or ""}" placeholder="Search by name, industry, phone, domain..." />
+          <button type="submit">Search</button>
+          <a href="/" style="margin-left:12px;">Clear</a>
+        </form>
+      </div>
+      <div>
+        <h3>Export</h3>
+        <p><a href="/export.csv">Download CSV</a> | <a href="/export.json">Download JSON</a></p>
+      </div>
+    </div>
+
+    <h3>Saved Leads (latest)</h3>
+    <table>
+      <tr>
+        <th>Business Name</th><th>Industry</th><th>Phone</th><th>Emails</th><th>Socials</th><th>Domain</th><th>Conf</th>
+      </tr>
+      {rows}
+    </table>
+    """
+    return HTMLResponse(page_template(body))
+
+@app.post("/enrich_one")
+async def enrich_single(url: str = Form(...)):
+    url = normalize_url(url)
+    data = await enrich_one(url)
+    upsert_lead(data)
+    return JSONResponse({"saved": True, "lead": data})
+
+@app.post("/enrich_bulk")
+async def enrich_bulk(urls: str = Form(...), concurrency: int = Form(5), save: Optional[str] = Form(None)):
+    raw = [u.strip() for u in (urls or "").splitlines() if u.strip()]
+    # basic cleanup
+    cleaned = [normalize_url(u) for u in raw if u]
+    results = await enrich_many(cleaned, concurrency=max(1, min(int(concurrency), 12)))
+
+    if save is not None:
+        for r in results:
+            upsert_lead(r)
+
+    return JSONResponse({
+        "count": len(results),
+        "saved": save is not None,
+        "results": results
+    })
+
+@app.get("/export.json")
+def export_json():
+    leads = list_leads(limit=5000)
+    return JSONResponse(leads)
+
+@app.get("/export.csv")
+def export_csv():
+    leads = list_leads(limit=5000)
+    output = io.StringIO()
+    fieldnames = ["business_name","industry","phone","emails","address","domain","final_url","confidence","socials","notes","created_at"]
+    w = csv.DictWriter(output, fieldnames=fieldnames)
+    w.writeheader()
+    for r in leads:
+        w.writerow({k: r.get(k,"") for k in fieldnames})
+    output.seek(0)
+    return StreamingResponse(
+        io.BytesIO(output.getvalue().encode("utf-8")),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=leads.csv"}
+    )

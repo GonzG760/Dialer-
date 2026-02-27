@@ -1,4 +1,31 @@
+import { sql } from "drizzle-orm";
+import { pgTable, text, varchar, real, serial, timestamp } from "drizzle-orm/pg-core";
+import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
+
+export const leads = pgTable("leads", {
+  id: serial("id").primaryKey(),
+  input_url: text("input_url").notNull(),
+  final_url: text("final_url").default(""),
+  domain: text("domain").default(""),
+  business_name: text("business_name").default(""),
+  industry: text("industry").default(""),
+  phone: text("phone").default(""),
+  emails: text("emails").default(""),
+  address: text("address").default(""),
+  socials: text("socials").default(""),
+  confidence: real("confidence").default(0),
+  notes: text("notes").default(""),
+  created_at: timestamp("created_at").defaultNow(),
+});
+
+export const insertLeadSchema = createInsertSchema(leads).omit({
+  id: true,
+  created_at: true,
+});
+
+export type InsertLead = z.infer<typeof insertLeadSchema>;
+export type Lead = typeof leads.$inferSelect;
 
 export const scrapeRequestSchema = z.object({
   url: z.string().min(1, "URL is required").refine((val) => {
@@ -20,18 +47,24 @@ export const scrapeRequestSchema = z.object({
   }, "Please enter a valid public website URL"),
 });
 
-export type ScrapeRequest = z.infer<typeof scrapeRequestSchema>;
+export const bulkScrapeRequestSchema = z.object({
+  urls: z.array(z.string().min(1)).min(1, "At least one URL is required").max(50, "Maximum 50 URLs at a time"),
+  concurrency: z.number().min(1).max(12).default(5),
+});
 
-export interface ScrapeResult {
+export type ScrapeRequest = z.infer<typeof scrapeRequestSchema>;
+export type BulkScrapeRequest = z.infer<typeof bulkScrapeRequestSchema>;
+
+export interface EnrichResult {
+  input_url: string;
+  final_url: string;
+  domain: string;
   business_name: string;
   industry: string;
-  phone_number: string;
-  source_url: string;
-}
-
-export interface ScrapeHistoryItem {
-  id: string;
-  url: string;
-  result: ScrapeResult;
-  scrapedAt: string;
+  phone: string;
+  emails: string;
+  address: string;
+  socials: string;
+  confidence: number;
+  notes: string;
 }
