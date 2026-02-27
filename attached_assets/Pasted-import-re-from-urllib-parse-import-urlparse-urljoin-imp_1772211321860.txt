@@ -1,0 +1,92 @@
+import re
+from urllib.parse import urlparse, urljoin
+
+import phonenumbers
+import tldextract
+
+EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
+PHONE_RE = re.compile(r"(\+?\d[\d\-\s\(\)\.]{7,}\d)")
+TEL_RE = re.compile(r"tel:\s*([^\s\"'>]+)", re.I)
+
+SOCIAL_DOMAINS = {
+    "facebook.com": "facebook",
+    "instagram.com": "instagram",
+    "linkedin.com": "linkedin",
+    "twitter.com": "twitter",
+    "x.com": "twitter",
+    "tiktok.com": "tiktok",
+    "youtube.com": "youtube",
+}
+
+def normalize_url(url: str) -> str:
+    url = (url or "").strip()
+    if not url:
+        return ""
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    return url
+
+def root_origin(url: str) -> str:
+    p = urlparse(url)
+    return f"{p.scheme}://{p.netloc}"
+
+def get_registered_domain(url: str) -> str:
+    ext = tldextract.extract(url)
+    if not ext.domain or not ext.suffix:
+        return ""
+    return f"{ext.domain}.{ext.suffix}"
+
+def safe_join(base: str, path: str) -> str:
+    return urljoin(base, path)
+
+def extract_emails(text: str, limit=10):
+    emails = list(dict.fromkeys(EMAIL_RE.findall(text or "")))
+    return emails[:limit]
+
+def phone_candidates(text: str, limit=30):
+    cands = []
+    if not text:
+        return cands
+    # tel:
+    cands.extend([m.strip() for m in TEL_RE.findall(text)])
+    # regex
+    cands.extend([m.strip() for m in PHONE_RE.findall(text)])
+    # clean
+    cleaned = []
+    for c in cands:
+        c = c.strip()
+        c = re.sub(r"^tel:", "", c, flags=re.I)
+        c = c.replace("\u200b", "")
+        cleaned.append(c)
+    # de-dupe preserve order
+    out = list(dict.fromkeys(cleaned))
+    return out[:limit]
+
+def validate_phone(cands, default_region="US") -> str:
+    for c in cands or []:
+        # keep digits and +
+        raw = re.sub(r"[^\d\+]", "", c)
+        if len(raw) < 7:
+            continue
+        try:
+            num = phonenumbers.parse(raw, default_region)
+            if phonenumbers.is_valid_number(num):
+                # National formatting reads well for US
+                return phonenumbers.format_number(num, phonenumbers.PhoneNumberFormat.NATIONAL)
+        except Exception:
+            continue
+    return ""
+
+def extract_social_links(links):
+    out = {}
+    for href in links:
+        if not href:
+            continue
+        href_l = href.lower()
+        for dom, key in SOCIAL_DOMAINS.items():
+            if dom in href_l:
+                out[key] = href
+    return out
+
+def compact_whitespace(s: str) -> str:
+    return re.sub(r"\s+", " ", (s or "")).strip()

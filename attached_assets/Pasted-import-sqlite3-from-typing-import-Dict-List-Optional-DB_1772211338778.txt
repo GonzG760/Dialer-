@@ -1,0 +1,123 @@
+import sqlite3
+from typing import Dict, List, Optional
+
+DB_PATH = "leads.db"
+
+def init_db():
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    cur.execute("""
+    CREATE TABLE IF NOT EXISTS leads (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        input_url TEXT,
+        final_url TEXT,
+        domain TEXT,
+        business_name TEXT,
+        industry TEXT,
+        phone TEXT,
+        emails TEXT,
+        address TEXT,
+        socials TEXT,
+        confidence REAL,
+        notes TEXT,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+    """)
+    con.commit()
+    con.close()
+
+def upsert_lead(row: Dict):
+    con = sqlite3.connect(DB_PATH)
+    cur = con.cursor()
+    # De-dupe by domain if available else by final_url
+    domain = row.get("domain") or ""
+    final_url = row.get("final_url") or ""
+    key_field = "domain" if domain else "final_url"
+    key_value = domain if domain else final_url
+
+    cur.execute(f"SELECT id FROM leads WHERE {key_field} = ?", (key_value,))
+    existing = cur.fetchone()
+
+    if existing:
+        lead_id = existing[0]
+        cur.execute("""
+            UPDATE leads SET
+                input_url=?,
+                final_url=?,
+                domain=?,
+                business_name=?,
+                industry=?,
+                phone=?,
+                emails=?,
+                address=?,
+                socials=?,
+                confidence=?,
+                notes=?
+            WHERE id=?
+        """, (
+            row.get("input_url",""),
+            row.get("final_url",""),
+            row.get("domain",""),
+            row.get("business_name",""),
+            row.get("industry",""),
+            row.get("phone",""),
+            row.get("emails",""),
+            row.get("address",""),
+            row.get("socials",""),
+            float(row.get("confidence", 0.0)),
+            row.get("notes",""),
+            lead_id
+        ))
+    else:
+        cur.execute("""
+            INSERT INTO leads (
+                input_url, final_url, domain, business_name, industry, phone,
+                emails, address, socials, confidence, notes
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+        """, (
+            row.get("input_url",""),
+            row.get("final_url",""),
+            row.get("domain",""),
+            row.get("business_name",""),
+            row.get("industry",""),
+            row.get("phone",""),
+            row.get("emails",""),
+            row.get("address",""),
+            row.get("socials",""),
+            float(row.get("confidence", 0.0)),
+            row.get("notes",""),
+        ))
+    con.commit()
+    con.close()
+
+def list_leads(q: Optional[str] = None, limit: int = 200) -> List[Dict]:
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    cur = con.cursor()
+
+    if q:
+        like = f"%{q}%"
+        cur.execute("""
+            SELECT * FROM leads
+            WHERE business_name LIKE ? OR industry LIKE ? OR phone LIKE ? OR domain LIKE ?
+            ORDER BY created_at DESC
+            LIMIT ?
+        """, (like, like, like, like, limit))
+    else:
+        cur.execute("""
+            SELECT * FROM leads
+            ORDER BY created_at DESC
+            LIMIT ?
+        """, (limit,))
+    rows = [dict(r) for r in cur.fetchall()]
+    con.close()
+    return rows
+
+def get_lead(lead_id: int) -> Optional[Dict]:
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    cur = con.cursor()
+    cur.execute("SELECT * FROM leads WHERE id=?", (lead_id,))
+    r = cur.fetchone()
+    con.close()
+    return dict(r) if r else None
