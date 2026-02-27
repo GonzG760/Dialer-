@@ -1,5 +1,5 @@
 import { sql } from "drizzle-orm";
-import { pgTable, text, varchar, real, serial, timestamp } from "drizzle-orm/pg-core";
+import { pgTable, text, varchar, real, serial, timestamp, integer, uniqueIndex } from "drizzle-orm/pg-core";
 import { createInsertSchema } from "drizzle-zod";
 import { z } from "zod";
 
@@ -160,3 +160,148 @@ export interface DirectoryScrapeResponse {
   errors: string[];
   verification: VerificationReport;
 }
+
+export const LIST_STATUSES = ["draft", "scraping", "ready", "archived"] as const;
+export type ListStatus = typeof LIST_STATUSES[number];
+
+export const scrapeLists = pgTable("scrape_lists", {
+  id: serial("id").primaryKey(),
+  name: text("name").notNull(),
+  source_url: text("source_url").notNull(),
+  pages_planned: integer("pages_planned").default(1),
+  pages_scraped: integer("pages_scraped").default(0),
+  scrape_limit: integer("scrape_limit"),
+  status: text("status").default("draft"),
+  created_at: timestamp("created_at").defaultNow(),
+  updated_at: timestamp("updated_at").defaultNow(),
+});
+
+export const insertScrapeListSchema = createInsertSchema(scrapeLists).omit({
+  id: true,
+  created_at: true,
+  updated_at: true,
+  pages_scraped: true,
+  status: true,
+});
+
+export type InsertScrapeList = z.infer<typeof insertScrapeListSchema>;
+export type ScrapeList = typeof scrapeLists.$inferSelect;
+
+export const LEAD_STATUSES = [
+  "new", "queued", "calling", "connected", "no_answer", "voicemail",
+  "busy", "failed", "callback", "not_interested", "do_not_call",
+  "wrong_number", "invalid_phone"
+] as const;
+export type LeadStatus = typeof LEAD_STATUSES[number];
+
+export const crmLeads = pgTable("crm_leads", {
+  id: serial("id").primaryKey(),
+  list_id: integer("list_id").notNull(),
+  business_name: text("business_name").default(""),
+  phone_e164: text("phone_e164").default(""),
+  phone_raw: text("phone_raw").default(""),
+  listing_url: text("listing_url").default(""),
+  website: text("website"),
+  address: text("address"),
+  city: text("city"),
+  state: text("state"),
+  category: text("category"),
+  tags: text("tags").default("[]"),
+  lead_status: text("lead_status").default("new"),
+  last_call_at: timestamp("last_call_at"),
+  call_attempts: integer("call_attempts").default(0),
+  notes: text("notes"),
+  created_at: timestamp("created_at").defaultNow(),
+  updated_at: timestamp("updated_at").defaultNow(),
+}, (table) => [
+  uniqueIndex("crm_leads_phone_list_idx").on(table.phone_e164, table.list_id),
+]);
+
+export const insertCrmLeadSchema = createInsertSchema(crmLeads).omit({
+  id: true,
+  created_at: true,
+  updated_at: true,
+  last_call_at: true,
+  call_attempts: true,
+});
+
+export type InsertCrmLead = z.infer<typeof insertCrmLeadSchema>;
+export type CrmLead = typeof crmLeads.$inferSelect;
+
+export const BATCH_STATUSES = ["draft", "running", "paused", "completed", "cancelled"] as const;
+export type BatchStatus = typeof BATCH_STATUSES[number];
+
+export const callBatches = pgTable("call_batches", {
+  id: serial("id").primaryKey(),
+  list_id: integer("list_id").notNull(),
+  name: text("name").default(""),
+  status: text("status").default("draft"),
+  batch_size: integer("batch_size").default(10),
+  concurrency: integer("concurrency").default(1),
+  cooldown_hours: integer("cooldown_hours").default(72),
+  total_leads: integer("total_leads").default(0),
+  attempted: integer("attempted").default(0),
+  connected: integer("connected").default(0),
+  created_at: timestamp("created_at").defaultNow(),
+  updated_at: timestamp("updated_at").defaultNow(),
+});
+
+export const insertCallBatchSchema = createInsertSchema(callBatches).omit({
+  id: true,
+  created_at: true,
+  updated_at: true,
+  status: true,
+  total_leads: true,
+  attempted: true,
+  connected: true,
+});
+
+export type InsertCallBatch = z.infer<typeof insertCallBatchSchema>;
+export type CallBatch = typeof callBatches.$inferSelect;
+
+export const CALL_STATUSES = [
+  "initiated", "new", "queued", "calling", "connected", "no_answer",
+  "voicemail", "busy", "failed", "callback", "not_interested",
+  "do_not_call", "wrong_number", "invalid_phone"
+] as const;
+
+export const callAttempts = pgTable("call_attempts", {
+  id: serial("id").primaryKey(),
+  batch_id: integer("batch_id").notNull(),
+  lead_id: integer("lead_id").notNull(),
+  vapi_call_id: text("vapi_call_id"),
+  status: text("status").default("initiated"),
+  started_at: timestamp("started_at").defaultNow(),
+  ended_at: timestamp("ended_at"),
+  outcome_code: text("outcome_code"),
+  transcript: text("transcript"),
+  recording_url: text("recording_url"),
+  metadata: text("metadata"),
+});
+
+export const insertCallAttemptSchema = createInsertSchema(callAttempts).omit({
+  id: true,
+  started_at: true,
+  ended_at: true,
+});
+
+export type InsertCallAttempt = z.infer<typeof insertCallAttemptSchema>;
+export type CallAttempt = typeof callAttempts.$inferSelect;
+
+export const dncList = pgTable("dnc_list", {
+  id: serial("id").primaryKey(),
+  phone_e164: text("phone_e164").notNull(),
+  reason: text("reason").default(""),
+  source: text("source").default("manual"),
+  created_at: timestamp("created_at").defaultNow(),
+}, (table) => [
+  uniqueIndex("dnc_phone_idx").on(table.phone_e164),
+]);
+
+export const insertDncSchema = createInsertSchema(dncList).omit({
+  id: true,
+  created_at: true,
+});
+
+export type InsertDnc = z.infer<typeof insertDncSchema>;
+export type DncEntry = typeof dncList.$inferSelect;

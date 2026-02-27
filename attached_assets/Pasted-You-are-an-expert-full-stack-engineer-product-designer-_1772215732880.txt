@@ -1,0 +1,265 @@
+You are an expert full-stack engineer + product designer. You are working inside an existing Replit app that already scrapes business directories across multiple pages and correctly extracts business name + phone + listing URL (and any other fields we already capture). The scraper is working exactly as intended. DO NOT break it. Build on top of it.
+
+GOAL
+Add a robust “Lists + VAPI Dialer + Mini CRM” layer:
+1) Create named lists from directory scrapes (ex: “Los Angeles Electricians”, “San Diego Plumbers”)
+2) Store leads in a database with dedupe and “do not call” protection
+3) Allow launching call batches from a list via VAPI (cadence/batch size)
+4) Track outcomes via VAPI webhooks (connected, no answer, voicemail, busy, failed, do-not-call, callback requested, bad time, etc.)
+5) Provide a mobile-first UI so field users can run this from a phone
+6) Provide AI-assisted segmentation and list cleanup (optional but scaffold it so it’s easy)
+
+NON-NEGOTIABLES
+- Keep the existing scraper intact. Only refactor if necessary and fully tested.
+- Everything must be reliable, idempotent, and safe (no duplicate calls, no repeated scraping without user intent).
+- Mobile-first UX: large buttons, minimal typing, single-column layout, fast load.
+- Must be easy: 3 screens max for the main flow: Lists → Leads → Dial Batch.
+- Add guardrails: rate limiting, “do not call”, dedupe, cooldown window to prevent repeat calls.
+
+TECH STACK ASSUMPTIONS (adjust to match repo)
+- If project is Node/Express + React: use that.
+- If project is Python/FastAPI + simple frontend: use that.
+- If project is Next.js: use Next.
+Whatever exists now, keep consistent with current stack.
+
+DATABASE
+Add a proper DB layer (prefer Postgres if available in Replit; otherwise SQLite). Add migrations.
+
+Data Model (minimum required):
+- lists
+  - id (uuid)
+  - name (text)
+  - source_url (text)
+  - pages_planned (int)  // how many pages user wants
+  - pages_scraped (int)  // progress tracking
+  - scrape_limit (int)   // max records target for that list (optional)
+  - status (enum: draft, scraping, ready, archived)
+  - created_at, updated_at
+
+- leads
+  - id (uuid)
+  - list_id (uuid FK)
+  - business_name (text)
+  - phone_e164 (text)     // normalized
+  - phone_raw (text)
+  - listing_url (text)
+  - website (text nullable)
+  - address (text nullable)
+  - city (text nullable)
+  - state (text nullable)
+  - category (text nullable)
+  - tags (json/text)      // segmentation tags like ["hot","bad_time","dnc"]
+  - lead_status (enum: new, queued, calling, connected, no_answer, voicemail, busy, failed, callback, not_interested, do_not_call, wrong_number, invalid_phone)
+  - last_call_at (datetime nullable)
+  - call_attempts (int default 0)
+  - notes (text nullable)
+  - created_at, updated_at
+
+Uniqueness / Dedupe:
+- Unique constraint on (phone_e164, list_id) AND also global uniqueness option: (phone_e164) to prevent duplicates across lists if desired.
+- When importing/scraping leads, upsert by phone_e164 and preserve the most complete record.
+
+- call_batches
+  - id (uuid)
+  - list_id (uuid)
+  - name (text) // default: “Batch YYYY-MM-DD HH:mm”
+  - status (enum: draft, running, paused, completed, cancelled)
+  - batch_size (int)
+  - concurrency (int) // how many simultaneous calls
+  - cooldown_hours (int) // prevent re-calling within X hours
+  - created_at, updated_at
+
+- call_attempts
+  - id (uuid)
+  - batch_id (uuid)
+  - lead_id (uuid)
+  - vapi_call_id (text nullable)
+  - status (enum mirrors lead_status + “initiated”)
+  - started_at, ended_at
+  - outcome_code (text nullable)
+  - transcript (text nullable)
+  - recording_url (text nullable)
+  - metadata (json/text nullable)
+
+- dnc (do_not_call)
+  - id (uuid)
+  - phone_e164 (text unique)
+  - reason (text)
+  - source (enum: manual, webhook, ai)
+  - created_at
+
+PHONE NORMALIZATION
+- Normalize all phones to E.164 where possible.
+- If invalid/unparseable: mark invalid_phone and exclude from dialing.
+
+UI/UX (MOBILE-FIRST)
+Build these screens:
+
+SCREEN 1: “Lists”
+- Big CTA button: “New List”
+- Each list card shows: name, source URL, leads count, status, last updated
+- Tap list → goes to Leads screen
+- New List flow (single modal or page):
+  - List Name (required)
+  - Directory URL (required)
+  - Pages to scrape (required, default 1)
+  - Optional: “Target lead count” (optional)
+  - Start Scrape button
+- Show scrape progress live: pages_scraped/pages_planned, leads captured.
+- Button: “Stop scrape” (safe cancellation)
+
+SCREEN 2: “Leads”
+- Top stats: total, callable, connected, callbacks, DNC
+- Search bar (name/phone)
+- Filters as chips: New, Callable, Connected, Callback, DNC, Invalid, Called Recently
+- Lead row: Business Name, Phone, Status chip
+- Tap lead → Lead detail drawer:
+  - Call now (single call via VAPI)
+  - Mark DNC
+  - Add note
+  - Set callback
+- Bulk actions (mobile-friendly):
+  - “Select” mode → Mark DNC / Add tag / Export CSV
+- Export CSV for list (for offline or other CRM)
+
+SCREEN 3: “Dial Batch”
+From Leads screen, button: “Start Dial Batch”
+- Setup:
+  - Batch Size (10/20/50/custom)
+  - Concurrency (1-3 default 1)
+  - Cooldown (default 72 hours)
+  - Exclude statuses: DNC, invalid, not_interested, wrong_number, called recently
+  - Start button
+- Running view:
+  - Progress bar: attempted / total
+  - Live log: who is being called, outcome updates
+  - Pause / Resume / Stop
+  - “Prevent duplicates” always on
+  - “Skip” current lead
+- After completion:
+  - Summary: connected count, callbacks, DNC, no answer, voicemail
+  - Button: “Review callbacks”
+
+VAPI INTEGRATION
+Implement a VAPI integration layer that supports:
+- Making a call to a specific phone number with metadata (lead_id, list_id, batch_id).
+- Starting a batch: enqueue leads and dispatch calls respecting concurrency.
+- Webhook receiver endpoint to update call outcomes and transcripts.
+
+CONFIG
+Add a Settings page OR env config for:
+- VAPI_API_KEY
+- VAPI_BASE_URL (default official)
+- VAPI_ASSISTANT_ID (or agent id)
+- OUTBOUND_CALLER_ID (Twilio number or caller id, if required by VAPI)
+- PUBLIC_WEBHOOK_URL (for VAPI to reach)
+Store secrets in Replit Secrets.
+
+API ROUTES (minimum)
+- POST /api/lists  {name, source_url, pages_planned, scrape_limit?}
+- GET /api/lists
+- GET /api/lists/:id
+- POST /api/lists/:id/scrape/start
+- POST /api/lists/:id/scrape/stop
+
+- GET /api/lists/:id/leads?status=&q=&page=
+- PATCH /api/leads/:id  {status?, notes?, tags?, callback_at?}
+- POST /api/leads/:id/dnc  {reason}
+- POST /api/lists/:id/export.csv
+
+- POST /api/batches {list_id, batch_size, concurrency, cooldown_hours}
+- POST /api/batches/:id/start
+- POST /api/batches/:id/pause
+- POST /api/batches/:id/resume
+- POST /api/batches/:id/stop
+- GET /api/batches/:id
+
+- POST /api/vapi/call  {lead_id, batch_id?}
+- POST /api/vapi/webhook  (verify signature if available; update call_attempts + leads)
+
+DIALING LOGIC (IMPORTANT)
+When starting a batch, build a candidate set:
+- lead_status in [new, no_answer, voicemail, busy, failed, callback] ONLY
+- Exclude invalid_phone
+- Exclude do_not_call / dnc table
+- Exclude last_call_at within cooldown_hours
+- Exclude call_attempts >= max_attempts (set default max_attempts=3)
+Sort order:
+1) callbacks due now (if callback time <= now)
+2) new leads
+3) previously no_answer/voicemail/busy
+
+Concurrency:
+- Maintain a job runner that picks the next eligible lead when an in-flight call ends.
+- Persist state so refresh doesn’t break the batch.
+- Ensure idempotency: if the same batch start is clicked twice, do not duplicate calls.
+
+WEBHOOK OUTCOMES → STATUSES
+Map VAPI outcomes to our lead_status:
+- connected → connected
+- voicemail → voicemail
+- no_answer → no_answer
+- busy → busy
+- failed → failed
+- do_not_call / user_requested_dnc → do_not_call (also insert into dnc table)
+- wrong_number → wrong_number (optionally also DNC)
+- not_interested → not_interested
+- callback_requested / bad_time → callback (and tag “bad_time”)
+Also store:
+- transcript (if available)
+- recording_url (if available)
+- ended_at timestamps
+Increment call_attempts and set last_call_at.
+
+AI-ASSISTED SEGMENTATION (OPTIONAL BUT DESIRED)
+Add an “Auto-tag” button on completed calls that:
+- Reads transcript summary (or call outcome notes)
+- Suggests tags: hot, warm, callback, gatekeeper, decision_maker, not_interested, dnc
+- Never auto-dials; only classification.
+If no LLM key exists, stub this with a placeholder function and clean interface so it can be wired later.
+
+FIELD-USAGE / ON-THE-ROAD REQUIREMENTS
+- UI must be responsive, thumb-friendly, fast
+- Minimal text entry; use defaults and quick toggles
+- Offline-ish tolerance: cache last opened list/leads in local storage if frontend supports it
+- Large buttons: “Start Batch”, “Pause”, “Call Now”, “Mark DNC”
+- Show “Last called” and “Attempts” clearly so users trust it won’t spam
+
+TESTING & QUALITY
+- Add unit tests for:
+  - phone normalization
+  - dedupe/upsert
+  - lead eligibility filter
+  - webhook mapping
+- Add integration test (or mock) for VAPI call creation and webhook processing.
+- Add a “Demo Mode” switch if no VAPI key exists: simulate calls + outcomes.
+
+DELIVERABLES
+1) Updated DB schema + migrations
+2) Backend routes
+3) VAPI client wrapper
+4) Webhook handler
+5) Batch runner (with concurrency + pause/resume)
+6) New UI screens (Lists, Leads, Dial Batch) + mobile styling
+7) Export CSV
+8) DNC enforcement everywhere
+9) Clear README section: how to set secrets, set webhook URL in VAPI, run locally
+
+IMPLEMENTATION PLAN (DO THIS IN ORDER)
+Step 1: Add DB tables/migrations and model layer.
+Step 2: Implement list creation + scraping-to-list pipeline (reuse existing scraper results, write to DB with dedupe).
+Step 3: Implement Leads UI with filters + detail actions (DNC, notes, call now).
+Step 4: Implement VAPI client wrapper + “single call” endpoint.
+Step 5: Implement webhook receiver + status updates + transcript storage.
+Step 6: Implement call batches with concurrency + pause/resume + cooldown rules.
+Step 7: Implement Dial Batch UI with live progress.
+Step 8: Add CSV export and QA tests.
+Step 9: Add optional AI auto-tagging scaffolding.
+
+FINAL CONSTRAINT
+If anything is ambiguous about VAPI payload formats, implement a flexible adapter:
+- store raw webhook payload in metadata
+- map known fields safely
+- do not crash on unknown fields
+
+Now implement. Make incremental commits/checkpoints. Keep the existing scraper working and add these features without regressions.

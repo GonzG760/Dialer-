@@ -5,11 +5,17 @@ import { Toaster } from "@/components/ui/toaster";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import NotFound from "@/pages/not-found";
 import Home from "@/pages/home";
+import ListsPage from "@/pages/lists";
+import CrmLeadsPage from "@/pages/crm-leads";
+import BatchPage from "@/pages/batch";
 
 function Router() {
   return (
     <Switch>
       <Route path="/" component={Home} />
+      <Route path="/lists" component={ListsPage} />
+      <Route path="/lists/:id/leads" component={CrmLeadsPage} />
+      <Route path="/lists/:id/batch" component={BatchPage} />
       <Route component={NotFound} />
     </Switch>
   );

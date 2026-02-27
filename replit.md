@@ -1,74 +1,105 @@
-# Lead Enricher
+# Lead Enricher + CRM Dialer
 
-A full-stack lead enrichment tool that scrapes business contact information from websites. Features single URL enrichment, bulk URL enrichment, directory page scraping with pagination, PostgreSQL persistence, search, and CSV/JSON export.
+A full-stack lead enrichment tool with CRM and VAPI dialer integration. Features single/bulk URL enrichment, directory page scraping with pagination, named lists, phone normalization, DNC enforcement, batch dialing with pause/resume, and mobile-first UI.
 
 ## Architecture
 
-- **Frontend**: React + Vite + shadcn/ui + TailwindCSS
-- **Backend**: Express.js with scraping logic
-- **Database**: PostgreSQL via Drizzle ORM
-- **Routing**: wouter for client-side routing
+- **Frontend**: React + Vite + shadcn/ui + TailwindCSS + wouter routing
+- **Backend**: Express.js with scraping logic + VAPI integration
+- **Database**: PostgreSQL via Drizzle ORM (pg driver)
 - **State Management**: TanStack React Query
 
 ## Key Files
 
-- `shared/schema.ts` - DB schema (leads + directory_leads tables) + shared types
+- `shared/schema.ts` - DB schema (leads, directory_leads, scrape_lists, crm_leads, call_batches, call_attempts, dnc_list) + shared types
 - `server/db.ts` - PostgreSQL connection via pg + drizzle
 - `server/scraper.ts` - Single/bulk website enrichment (cheerio, libphonenumber-js)
-- `server/scraper-directory.ts` - Directory page scraping with pagination, robots.txt, multiple extraction strategies
-- `server/routes.ts` - API endpoints
-- `server/storage.ts` - Database CRUD for leads and directory_leads
-- `client/src/pages/home.tsx` - Main page with single/bulk/directory tabs, leads tables, search, export
-
-## API Endpoints
-
-### Website Enrichment
-- `POST /api/enrich` - Enrich a single URL (body: `{ url: string }`)
-- `POST /api/enrich/bulk` - Bulk enrich (body: `{ urls: string[], concurrency: number }`)
-- `GET /api/leads` - List leads (query: `?q=search&limit=200`)
-- `GET /api/leads/:id` - Get single lead
-- `DELETE /api/leads/:id` - Delete a lead
-- `GET /api/export/csv` - Export all leads as CSV
-- `GET /api/export/json` - Export all leads as JSON
-
-### Directory Scraping
-- `POST /api/scrape_directory` - Scrape a directory page with pagination (body: `{ url, max_pages, max_listings, delay_seconds, save }`)
-- `POST /api/scrape_directory/test` - Test scrape (1 page, no save, returns verification report + 3 sample records)
-- `GET /api/directory_leads` - List directory leads (query: `?q=search&limit=500`)
-- `DELETE /api/directory_leads/:id` - Delete a directory lead
-- `DELETE /api/directory_leads` - Clear all directory leads
-- `GET /api/export/directory/csv` - Export directory leads as CSV
-- `GET /api/export/directory/json` - Export directory leads as JSON
+- `server/scraper-directory.ts` - Directory page scraping with pagination
+- `server/routes.ts` - All API endpoints (enrichment + CRM + VAPI + batches)
+- `server/storage.ts` - Database CRUD for all tables
+- `server/vapi.ts` - VAPI client wrapper, batch runner, webhook handler, demo mode
+- `client/src/App.tsx` - Routes: /, /lists, /lists/:id/leads, /lists/:id/batch
+- `client/src/pages/home.tsx` - Original enricher (single/bulk/directory tabs)
+- `client/src/pages/lists.tsx` - CRM Lists page (create, scrape, manage)
+- `client/src/pages/crm-leads.tsx` - Leads within a list (search, filter, call, DNC, notes)
+- `client/src/pages/batch.tsx` - Dial batch setup + live progress + pause/resume/stop
 
 ## Database Schema
 
-### leads table
-id, input_url, final_url, domain, business_name, industry, phone, emails, address, socials (JSON string), confidence (float 0-1), notes, created_at
+### Existing tables (unchanged)
+- `leads` - Single/bulk enrichment results
+- `directory_leads` - Raw directory scrape results
 
-### directory_leads table
-id, business_name, phone, industry, address, website, listing_url, source_page_url, domain, confidence (float 0-1), notes, created_at
+### CRM tables (new)
+- `scrape_lists` - Named lists (id, name, source_url, pages_planned, pages_scraped, scrape_limit, status, timestamps)
+- `crm_leads` - CRM leads with E.164 phones (id, list_id, business_name, phone_e164, phone_raw, listing_url, website, address, city, state, category, tags, lead_status, last_call_at, call_attempts, notes, timestamps). Unique on (phone_e164, list_id)
+- `call_batches` - Dial batches (id, list_id, name, status, batch_size, concurrency, cooldown_hours, total_leads, attempted, connected, timestamps)
+- `call_attempts` - Individual call records (id, batch_id, lead_id, vapi_call_id, status, timestamps, outcome_code, transcript, recording_url, metadata)
+- `dnc_list` - Do Not Call registry (id, phone_e164 unique, reason, source, timestamp)
+
+## API Endpoints
+
+### Website Enrichment (existing)
+- `POST /api/enrich` - Enrich a single URL
+- `POST /api/enrich/bulk` - Bulk enrich
+- `GET /api/leads` - List enrichment leads
+- `DELETE /api/leads/:id`
+- `GET /api/export/csv` / `GET /api/export/json`
+
+### Directory Scraping (existing)
+- `POST /api/scrape_directory` - Scrape directory
+- `POST /api/scrape_directory/test` - Test scrape (1 page, no save)
+- `GET /api/directory_leads` - List directory leads
+- `DELETE /api/directory_leads/:id` / `DELETE /api/directory_leads`
+- `GET /api/export/directory/csv` / `GET /api/export/directory/json`
+
+### CRM Lists
+- `POST /api/lists` - Create list
+- `GET /api/lists` - List all (with lead counts)
+- `GET /api/lists/:id` - Get list detail
+- `DELETE /api/lists/:id` - Delete list + its leads
+- `POST /api/lists/:id/scrape/start` - Start background scrape
+- `POST /api/lists/:id/scrape/stop` - Cancel scrape
+
+### CRM Leads
+- `GET /api/lists/:id/leads?q=&status=&limit=&offset=` - List leads with filtering
+- `GET /api/lists/:id/stats` - Lead status stats
+- `PATCH /api/crm-leads/:id` - Update lead (status, notes, tags)
+- `POST /api/crm-leads/:id/dnc` - Mark as DNC
+- `POST /api/lists/:id/export.csv` - Export list as CSV
+
+### Call Batches
+- `POST /api/batches` - Create batch
+- `GET /api/batches/:id` - Get batch with live status
+- `GET /api/batches?list_id=` - List batches
+- `POST /api/batches/:id/start` - Start dialing
+- `POST /api/batches/:id/pause` - Pause batch
+- `POST /api/batches/:id/resume` - Resume batch
+- `POST /api/batches/:id/stop` - Stop/cancel batch
+
+### VAPI / Calling
+- `POST /api/vapi/call` - Single call (lead_id)
+- `POST /api/vapi/webhook` - VAPI webhook receiver
+- `GET /api/vapi/config` - Check VAPI configuration
+
+### DNC
+- `GET /api/dnc` - List DNC entries
+- `DELETE /api/dnc/:phone` - Remove from DNC
+
+## VAPI Integration
+
+- If VAPI_API_KEY is not set, runs in **Demo Mode** (simulated calls with random outcomes)
+- Supports: VAPI_API_KEY, VAPI_ASSISTANT_ID, OUTBOUND_CALLER_ID, VAPI_BASE_URL
+- Webhook maps VAPI outcomes to lead statuses automatically
+- Batch runner manages concurrency, cooldown, DNC exclusion
+
+## Lead Status Flow
+new → queued → calling → (connected | no_answer | voicemail | busy | failed | callback | not_interested | do_not_call | wrong_number)
 
 ## Dependencies
 
 - `cheerio` - HTML parsing
-- `libphonenumber-js` - Phone number validation
+- `libphonenumber-js` - Phone normalization + validation
 - `pg` - PostgreSQL driver
 - `drizzle-orm` - ORM
-
-## How Enrichment Works
-
-1. Fetches homepage HTML
-2. Discovers additional pages (contact, about, services, etc.) from navigation links
-3. Extracts from each page: business name (JSON-LD, og tags, title, h1), industry (schema @type, meta description), phone (tel: links, regex + validation), emails (regex), address (JSON-LD), social media links
-4. Assigns confidence scores per field and computes weighted overall confidence
-5. Upserts lead into PostgreSQL (dedupes by domain)
-
-## How Directory Scraping Works
-
-1. Checks robots.txt before scraping
-2. Fetches directory/search results page with retry + backoff
-3. Runs 3 extraction strategies: card/listing pattern detection, JSON-LD structured data, heuristic phone-name pairing
-4. Detects pagination ("Next" links, rel="next", pagination containers) and follows
-5. Deduplicates by phone (or name+listing_url if no phone)
-6. Stops on: max pages, max listings, page loop detection, or stagnation
-7. Rate-limits requests with configurable delay between pages
+- `react-icons` - Company logos
