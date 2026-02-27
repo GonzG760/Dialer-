@@ -4,28 +4,116 @@ import { apiRequest, queryClient } from "@/lib/queryClient";
 import { useToast } from "@/hooks/use-toast";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import {
   Globe,
   Search,
   Building2,
   Phone,
   Briefcase,
+  Mail,
+  MapPin,
   ExternalLink,
-  Clock,
   Trash2,
   Loader2,
   CheckCircle2,
   XCircle,
-  Link2,
+  Download,
+  FileJson,
+  FileSpreadsheet,
   Sparkles,
+  Users,
+  Share2,
+  Zap,
 } from "lucide-react";
-import type { ScrapeHistoryItem, ScrapeResult } from "@shared/schema";
+import {
+  SiFacebook,
+  SiInstagram,
+  SiLinkedin,
+  SiYoutube,
+  SiTiktok,
+} from "react-icons/si";
+import { FaXTwitter } from "react-icons/fa6";
+import type { Lead } from "@shared/schema";
 
-function ResultField({
+function confidenceColor(conf: number): string {
+  if (conf >= 0.7) return "text-emerald-600 dark:text-emerald-400";
+  if (conf >= 0.4) return "text-amber-600 dark:text-amber-400";
+  return "text-muted-foreground";
+}
+
+function confidenceBg(conf: number): string {
+  if (conf >= 0.7) return "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+  if (conf >= 0.4) return "bg-amber-500/10 text-amber-700 dark:text-amber-300";
+  return "bg-muted text-muted-foreground";
+}
+
+function parseSocials(socialsStr: string): Record<string, string> {
+  try {
+    return JSON.parse(socialsStr || "{}");
+  } catch {
+    return {};
+  }
+}
+
+const socialIconMap: Record<string, any> = {
+  facebook: SiFacebook,
+  instagram: SiInstagram,
+  linkedin: SiLinkedin,
+  twitter: FaXTwitter,
+  youtube: SiYoutube,
+  tiktok: SiTiktok,
+};
+
+function SocialIcons({ socials }: { socials: Record<string, string> }) {
+  const entries = Object.entries(socials);
+  if (entries.length === 0) return <span className="text-xs text-muted-foreground italic">None</span>;
+  return (
+    <div className="flex items-center gap-1.5 flex-wrap">
+      {entries.map(([key, url]) => {
+        const Icon = socialIconMap[key];
+        if (!Icon) return null;
+        return (
+          <Tooltip key={key}>
+            <TooltipTrigger asChild>
+              <a
+                href={url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-muted-foreground transition-colors"
+                data-testid={`social-${key}`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+              </a>
+            </TooltipTrigger>
+            <TooltipContent side="top">
+              <p className="capitalize text-xs">{key}</p>
+            </TooltipContent>
+          </Tooltip>
+        );
+      })}
+    </div>
+  );
+}
+
+function ResultDetailField({
   icon: Icon,
   label,
   value,
@@ -38,14 +126,12 @@ function ResultField({
 }) {
   const found = value && value.trim().length > 0;
   return (
-    <div className="flex items-start gap-3 py-3" data-testid={testId}>
-      <div className="flex items-center justify-center w-9 h-9 rounded-md bg-accent/60 shrink-0">
-        <Icon className="w-4 h-4 text-accent-foreground" />
+    <div className="flex items-start gap-3 py-2.5" data-testid={testId}>
+      <div className="flex items-center justify-center w-8 h-8 rounded-md bg-accent/60 shrink-0">
+        <Icon className="w-3.5 h-3.5 text-accent-foreground" />
       </div>
       <div className="flex-1 min-w-0">
-        <p className="text-xs font-medium text-muted-foreground uppercase tracking-wider mb-0.5">
-          {label}
-        </p>
+        <p className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider mb-0.5">{label}</p>
         {found ? (
           <p className="text-sm font-medium break-words" data-testid={`${testId}-value`}>{value}</p>
         ) : (
@@ -53,52 +139,75 @@ function ResultField({
         )}
       </div>
       {found ? (
-        <CheckCircle2 className="w-4 h-4 text-emerald-500 dark:text-emerald-400 mt-2.5 shrink-0" />
+        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 dark:text-emerald-400 mt-2 shrink-0" />
       ) : (
-        <XCircle className="w-4 h-4 text-muted-foreground/50 mt-2.5 shrink-0" />
+        <XCircle className="w-3.5 h-3.5 text-muted-foreground/40 mt-2 shrink-0" />
       )}
     </div>
   );
 }
 
-function ResultCard({ result }: { result: ScrapeResult }) {
+function EnrichResultCard({ lead }: { lead: Lead }) {
+  const socials = parseSocials(lead.socials || "");
+  const socialCount = Object.keys(socials).length;
+
   const fields = [
-    { icon: Building2, label: "Business Name", value: result.business_name, testId: "field-business-name" },
-    { icon: Briefcase, label: "Industry", value: result.industry, testId: "field-industry" },
-    { icon: Phone, label: "Phone Number", value: result.phone_number, testId: "field-phone" },
+    { icon: Building2, label: "Business Name", value: lead.business_name || "", testId: "result-name" },
+    { icon: Briefcase, label: "Industry", value: lead.industry || "", testId: "result-industry" },
+    { icon: Phone, label: "Phone", value: lead.phone || "", testId: "result-phone" },
+    { icon: Mail, label: "Emails", value: lead.emails || "", testId: "result-emails" },
+    { icon: MapPin, label: "Address", value: lead.address || "", testId: "result-address" },
   ];
 
-  const foundCount = fields.filter((f) => f.value && f.value.trim().length > 0).length;
+  const foundCount = fields.filter((f) => f.value.trim().length > 0).length;
 
   return (
-    <Card data-testid="card-result">
-      <CardHeader className="pb-3">
+    <Card data-testid="card-enrich-result">
+      <CardHeader className="pb-2">
         <div className="flex items-center justify-between gap-1">
-          <CardTitle className="text-base">Scrape Results</CardTitle>
-          <Badge variant={foundCount === 3 ? "default" : "secondary"} data-testid="badge-found-count">
-            {foundCount}/3 found
-          </Badge>
+          <CardTitle className="text-base">Enrichment Results</CardTitle>
+          <div className="flex items-center gap-2">
+            <Badge className={confidenceBg(lead.confidence || 0)} data-testid="badge-confidence">
+              {Math.round((lead.confidence || 0) * 100)}% conf
+            </Badge>
+            <Badge variant={foundCount >= 4 ? "default" : "secondary"} data-testid="badge-found-count">
+              {foundCount}/{fields.length} found
+            </Badge>
+          </div>
         </div>
       </CardHeader>
       <CardContent className="pt-0">
         <div className="divide-y divide-border">
           {fields.map((f) => (
-            <ResultField key={f.label} {...f} />
+            <ResultDetailField key={f.label} {...f} />
           ))}
         </div>
 
-        {result.source_url && (
-          <div className="mt-3 pt-3 border-t">
+        {socialCount > 0 && (
+          <div className="flex items-center gap-3 py-2.5 border-t">
+            <div className="flex items-center justify-center w-8 h-8 rounded-md bg-accent/60 shrink-0">
+              <Share2 className="w-3.5 h-3.5 text-accent-foreground" />
+            </div>
+            <div className="flex-1">
+              <p className="text-[11px] font-medium text-muted-foreground uppercase tracking-wider mb-1">Social Media</p>
+              <SocialIcons socials={socials} />
+            </div>
+            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 dark:text-emerald-400 mt-0.5 shrink-0" />
+          </div>
+        )}
+
+        {lead.domain && (
+          <div className="mt-2 pt-2 border-t">
             <a
-              href={result.source_url}
+              href={lead.final_url || lead.input_url}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 text-xs text-muted-foreground transition-colors"
-              data-testid="link-source-url"
+              className="inline-flex items-center gap-1.5 text-xs text-muted-foreground"
+              data-testid="link-domain"
             >
-              <Link2 className="w-3 h-3" />
-              <span className="truncate max-w-[280px]">{result.source_url}</span>
-              <ExternalLink className="w-3 h-3 shrink-0" />
+              <Globe className="w-3 h-3" />
+              <span>{lead.domain}</span>
+              <ExternalLink className="w-3 h-3" />
             </a>
           </div>
         )}
@@ -107,26 +216,26 @@ function ResultCard({ result }: { result: ScrapeResult }) {
   );
 }
 
-function LoadingCard() {
+function LoadingCard({ message }: { message: string }) {
   return (
     <Card data-testid="card-loading">
       <CardHeader className="pb-3">
         <div className="flex items-center gap-2">
           <Loader2 className="w-4 h-4 animate-spin text-primary" />
-          <CardTitle className="text-base">Scraping website...</CardTitle>
+          <CardTitle className="text-base">{message}</CardTitle>
         </div>
         <p className="text-xs text-muted-foreground mt-1">
           Checking homepage, contact, and about pages for business information
         </p>
       </CardHeader>
       <CardContent className="pt-0">
-        <div className="space-y-4">
-          {[1, 2, 3].map((i) => (
+        <div className="space-y-3">
+          {[1, 2, 3, 4].map((i) => (
             <div key={i} className="flex items-center gap-3">
-              <Skeleton className="w-9 h-9 rounded-md" />
+              <Skeleton className="w-8 h-8 rounded-md" />
               <div className="flex-1 space-y-1.5">
-                <Skeleton className="w-20 h-3" />
-                <Skeleton className="w-40 h-4" />
+                <Skeleton className="w-16 h-2.5" />
+                <Skeleton className="w-36 h-3.5" />
               </div>
             </div>
           ))}
@@ -136,202 +245,390 @@ function LoadingCard() {
   );
 }
 
-function HistoryItem({ item }: { item: ScrapeHistoryItem }) {
-  const foundCount = [
-    item.result.business_name,
-    item.result.industry,
-    item.result.phone_number,
-  ].filter((v) => v && v.trim().length > 0).length;
-
-  const timeAgo = formatTimeAgo(item.scrapedAt);
+function LeadsTable({
+  leads,
+  onDelete,
+  isDeleting,
+}: {
+  leads: Lead[];
+  onDelete: (id: number) => void;
+  isDeleting: boolean;
+}) {
+  if (leads.length === 0) {
+    return (
+      <div className="text-center py-16" data-testid="empty-leads">
+        <div className="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-accent/60 mb-3">
+          <Users className="w-5 h-5 text-muted-foreground" />
+        </div>
+        <p className="text-sm text-muted-foreground">No leads yet. Enrich a URL to get started.</p>
+      </div>
+    );
+  }
 
   return (
-    <div className="flex items-center gap-3 py-2.5 group" data-testid={`history-item-${item.id}`}>
-      <div className="flex items-center justify-center w-8 h-8 rounded-md bg-accent/40 shrink-0">
-        <Globe className="w-3.5 h-3.5 text-muted-foreground" />
-      </div>
-      <div className="flex-1 min-w-0">
-        <p className="text-sm font-medium truncate">
-          {item.result.business_name || item.url}
-        </p>
-        <div className="flex items-center gap-2 text-xs text-muted-foreground">
-          <span>{timeAgo}</span>
-          <span className="opacity-30">|</span>
-          <span>{foundCount}/3 found</span>
-        </div>
-      </div>
-      <Badge
-        variant={foundCount === 3 ? "default" : foundCount > 0 ? "secondary" : "outline"}
-        className="text-xs"
-      >
-        {foundCount === 3 ? "Complete" : foundCount > 0 ? "Partial" : "Empty"}
-      </Badge>
+    <div className="rounded-md border overflow-auto" data-testid="table-leads">
+      <Table>
+        <TableHeader>
+          <TableRow>
+            <TableHead className="min-w-[160px]">Business</TableHead>
+            <TableHead className="min-w-[120px]">Industry</TableHead>
+            <TableHead className="min-w-[120px]">Phone</TableHead>
+            <TableHead className="min-w-[160px]">Emails</TableHead>
+            <TableHead className="min-w-[80px]">Socials</TableHead>
+            <TableHead className="min-w-[100px]">Domain</TableHead>
+            <TableHead className="min-w-[60px] text-center">Conf</TableHead>
+            <TableHead className="w-10"></TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {leads.map((lead) => {
+            const socials = parseSocials(lead.socials || "");
+            return (
+              <TableRow key={lead.id} data-testid={`lead-row-${lead.id}`}>
+                <TableCell className="font-medium text-sm">
+                  {lead.business_name || <span className="text-muted-foreground italic">Unknown</span>}
+                </TableCell>
+                <TableCell className="text-sm">{lead.industry || "-"}</TableCell>
+                <TableCell className="text-sm font-mono">{lead.phone || "-"}</TableCell>
+                <TableCell className="text-sm max-w-[200px]">
+                  <span className="truncate block">{lead.emails || "-"}</span>
+                </TableCell>
+                <TableCell>
+                  <SocialIcons socials={socials} />
+                </TableCell>
+                <TableCell className="text-sm">
+                  {lead.domain ? (
+                    <a
+                      href={lead.final_url || lead.input_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="text-muted-foreground inline-flex items-center gap-1"
+                      data-testid={`link-domain-${lead.id}`}
+                    >
+                      <span className="truncate max-w-[100px]">{lead.domain}</span>
+                      <ExternalLink className="w-3 h-3 shrink-0" />
+                    </a>
+                  ) : "-"}
+                </TableCell>
+                <TableCell className="text-center">
+                  <span className={`text-xs font-semibold ${confidenceColor(lead.confidence || 0)}`}>
+                    {Math.round((lead.confidence || 0) * 100)}%
+                  </span>
+                </TableCell>
+                <TableCell>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    onClick={() => onDelete(lead.id)}
+                    disabled={isDeleting}
+                    data-testid={`button-delete-${lead.id}`}
+                  >
+                    <Trash2 className="w-3.5 h-3.5 text-muted-foreground" />
+                  </Button>
+                </TableCell>
+              </TableRow>
+            );
+          })}
+        </TableBody>
+      </Table>
     </div>
   );
 }
 
-function formatTimeAgo(dateStr: string): string {
-  const d = new Date(dateStr);
-  const now = new Date();
-  const diffMs = now.getTime() - d.getTime();
-  const diffSec = Math.floor(diffMs / 1000);
-
-  if (diffSec < 60) return "Just now";
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
-  return `${Math.floor(diffSec / 86400)}d ago`;
-}
-
 export default function Home() {
-  const [urlInput, setUrlInput] = useState("");
+  const [singleUrl, setSingleUrl] = useState("");
+  const [bulkUrls, setBulkUrls] = useState("");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [activeSearch, setActiveSearch] = useState("");
   const { toast } = useToast();
 
-  const historyQuery = useQuery<ScrapeHistoryItem[]>({
-    queryKey: ["/api/history"],
+  const leadsQuery = useQuery<Lead[]>({
+    queryKey: ["/api/leads", activeSearch],
+    queryFn: async () => {
+      const url = activeSearch ? `/api/leads?q=${encodeURIComponent(activeSearch)}` : "/api/leads";
+      const res = await fetch(url, { credentials: "include" });
+      if (!res.ok) throw new Error("Failed to load leads");
+      return res.json();
+    },
   });
 
-  const scrapeMutation = useMutation({
+  const enrichMutation = useMutation({
     mutationFn: async (url: string) => {
-      const res = await apiRequest("POST", "/api/scrape", { url });
-      return (await res.json()) as ScrapeHistoryItem;
+      const res = await apiRequest("POST", "/api/enrich", { url });
+      return (await res.json()) as Lead;
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["/api/history"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/leads"] });
+      toast({ title: "Lead enriched and saved" });
     },
     onError: (err: Error) => {
-      toast({
-        title: "Scrape failed",
-        description: err.message,
-        variant: "destructive",
-      });
+      toast({ title: "Enrichment failed", description: err.message, variant: "destructive" });
     },
   });
 
-  const clearMutation = useMutation({
-    mutationFn: async () => {
-      await apiRequest("DELETE", "/api/history");
+  const bulkMutation = useMutation({
+    mutationFn: async (urls: string[]) => {
+      const res = await apiRequest("POST", "/api/enrich/bulk", { urls, concurrency: 5 });
+      return (await res.json()) as { count: number; leads: Lead[] };
+    },
+    onSuccess: (data) => {
+      queryClient.invalidateQueries({ queryKey: ["/api/leads"] });
+      toast({ title: `Enriched ${data.count} leads` });
+      setBulkUrls("");
+    },
+    onError: (err: Error) => {
+      toast({ title: "Bulk enrichment failed", description: err.message, variant: "destructive" });
+    },
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: async (id: number) => {
+      await apiRequest("DELETE", `/api/leads/${id}`);
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["/api/history"] });
+      queryClient.invalidateQueries({ queryKey: ["/api/leads"] });
     },
   });
 
-  const handleSubmit = (e: FormEvent) => {
+  const handleSingleSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (!urlInput.trim()) return;
-    scrapeMutation.mutate(urlInput.trim());
+    if (!singleUrl.trim()) return;
+    enrichMutation.mutate(singleUrl.trim());
   };
 
-  const latestResult = scrapeMutation.data?.result;
-  const history = historyQuery.data || [];
+  const handleBulkSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const urls = bulkUrls.split("\n").map((u) => u.trim()).filter(Boolean);
+    if (urls.length === 0) return;
+    if (urls.length > 50) {
+      toast({ title: "Too many URLs", description: "Maximum 50 URLs at a time", variant: "destructive" });
+      return;
+    }
+    bulkMutation.mutate(urls);
+  };
+
+  const handleSearch = (e: FormEvent) => {
+    e.preventDefault();
+    setActiveSearch(searchQuery);
+  };
+
+  const leads = leadsQuery.data || [];
 
   return (
     <div className="min-h-screen bg-background">
-      <div className="max-w-2xl mx-auto px-4 py-12 sm:py-16">
-        <div className="text-center mb-10">
-          <div className="inline-flex items-center justify-center w-14 h-14 rounded-2xl bg-primary/10 mb-4">
-            <Sparkles className="w-7 h-7 text-primary" />
+      <div className="max-w-6xl mx-auto px-4 py-8 sm:py-12">
+        <div className="text-center mb-8">
+          <div className="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-primary/10 mb-3">
+            <Sparkles className="w-6 h-6 text-primary" />
           </div>
-          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight mb-2" data-testid="text-title">
-            Contact Info Scraper
+          <h1 className="text-2xl sm:text-3xl font-bold tracking-tight mb-1.5" data-testid="text-title">
+            Lead Enricher
           </h1>
-          <p className="text-muted-foreground text-sm sm:text-base max-w-md mx-auto" data-testid="text-subtitle">
-            Enter a business website URL to extract their name, industry, and phone number automatically.
+          <p className="text-muted-foreground text-sm max-w-lg mx-auto" data-testid="text-subtitle">
+            Paste URLs to extract business name, industry, phone, emails, socials, and address. All leads are saved automatically.
           </p>
         </div>
 
-        <form onSubmit={handleSubmit} className="mb-8" data-testid="form-scrape">
-          <div className="flex gap-2">
-            <div className="relative flex-1">
-              <Globe className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground pointer-events-none" />
-              <Input
-                type="text"
-                placeholder="example.com or https://example.com"
-                value={urlInput}
-                onChange={(e) => setUrlInput(e.target.value)}
-                className="pl-9"
-                disabled={scrapeMutation.isPending}
-                data-testid="input-url"
-              />
-            </div>
-            <Button
-              type="submit"
-              disabled={scrapeMutation.isPending || !urlInput.trim()}
-              data-testid="button-scrape"
-            >
-              {scrapeMutation.isPending ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Search className="w-4 h-4" />
-              )}
-              <span className="ml-1.5 hidden sm:inline">Scrape</span>
-            </Button>
-          </div>
-        </form>
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 mb-8">
+          <Card className="lg:col-span-2">
+            <CardContent className="pt-6">
+              <Tabs defaultValue="single">
+                <TabsList className="mb-4">
+                  <TabsTrigger value="single" data-testid="tab-single">
+                    <Zap className="w-3.5 h-3.5 mr-1.5" />
+                    Single URL
+                  </TabsTrigger>
+                  <TabsTrigger value="bulk" data-testid="tab-bulk">
+                    <Users className="w-3.5 h-3.5 mr-1.5" />
+                    Bulk URLs
+                  </TabsTrigger>
+                </TabsList>
 
-        <div className="space-y-6">
-          {scrapeMutation.isPending && <LoadingCard />}
+                <TabsContent value="single">
+                  <form onSubmit={handleSingleSubmit} data-testid="form-single">
+                    <div className="flex gap-2">
+                      <div className="relative flex-1">
+                        <Globe className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground pointer-events-none" />
+                        <Input
+                          type="text"
+                          placeholder="example.com or https://example.com"
+                          value={singleUrl}
+                          onChange={(e) => setSingleUrl(e.target.value)}
+                          className="pl-9"
+                          disabled={enrichMutation.isPending}
+                          data-testid="input-single-url"
+                        />
+                      </div>
+                      <Button
+                        type="submit"
+                        disabled={enrichMutation.isPending || !singleUrl.trim()}
+                        data-testid="button-enrich"
+                      >
+                        {enrichMutation.isPending ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Zap className="w-4 h-4" />
+                        )}
+                        <span className="ml-1.5">Enrich</span>
+                      </Button>
+                    </div>
+                  </form>
+                </TabsContent>
 
-          {!scrapeMutation.isPending && latestResult && (
-            <ResultCard result={latestResult} />
-          )}
+                <TabsContent value="bulk">
+                  <form onSubmit={handleBulkSubmit} data-testid="form-bulk">
+                    <Textarea
+                      placeholder={"Paste one URL per line (max 50)\n\nexample1.com\nexample2.com\nexample3.com"}
+                      value={bulkUrls}
+                      onChange={(e) => setBulkUrls(e.target.value)}
+                      className="min-h-[140px] text-sm mb-3"
+                      disabled={bulkMutation.isPending}
+                      data-testid="input-bulk-urls"
+                    />
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs text-muted-foreground">
+                        {bulkUrls.split("\n").filter((u) => u.trim()).length} URLs entered
+                      </p>
+                      <Button
+                        type="submit"
+                        disabled={bulkMutation.isPending || !bulkUrls.trim()}
+                        data-testid="button-bulk-enrich"
+                      >
+                        {bulkMutation.isPending ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : (
+                          <Users className="w-4 h-4" />
+                        )}
+                        <span className="ml-1.5">Enrich All</span>
+                      </Button>
+                    </div>
+                  </form>
+                </TabsContent>
+              </Tabs>
+            </CardContent>
+          </Card>
 
-          {historyQuery.isLoading && (
-            <div className="space-y-2">
-              {[1, 2].map((i) => (
-                <Skeleton key={i} className="w-full h-14 rounded-md" />
-              ))}
-            </div>
-          )}
-
-          {history.length > 0 && (
-            <div data-testid="section-history">
-              <div className="flex items-center justify-between mb-3">
-                <div className="flex items-center gap-2">
-                  <Clock className="w-4 h-4 text-muted-foreground" />
-                  <h2 className="text-sm font-semibold">Recent Scrapes</h2>
-                  <Badge variant="secondary" className="text-xs">
-                    {history.length}
-                  </Badge>
-                </div>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => clearMutation.mutate()}
-                  disabled={clearMutation.isPending}
-                  data-testid="button-clear-history"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span className="ml-1.5">Clear</span>
-                </Button>
-              </div>
+          <div className="space-y-4">
+            {enrichMutation.isPending && <LoadingCard message="Enriching..." />}
+            {bulkMutation.isPending && <LoadingCard message="Bulk enriching..." />}
+            {!enrichMutation.isPending && enrichMutation.data && (
+              <EnrichResultCard lead={enrichMutation.data} />
+            )}
+            {!bulkMutation.isPending && bulkMutation.data && (
               <Card>
-                <CardContent className="py-1 px-4">
-                  <div className="divide-y divide-border">
-                    {history.map((item) => (
-                      <HistoryItem key={item.id} item={item} />
-                    ))}
+                <CardContent className="pt-6">
+                  <div className="flex items-center gap-2 mb-1">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-500" />
+                    <p className="text-sm font-medium">Bulk enrichment complete</p>
                   </div>
+                  <p className="text-xs text-muted-foreground">
+                    {bulkMutation.data.count} leads processed and saved
+                  </p>
                 </CardContent>
               </Card>
-            </div>
-          )}
+            )}
+            {!enrichMutation.isPending && !enrichMutation.data && !bulkMutation.isPending && !bulkMutation.data && (
+              <Card>
+                <CardContent className="pt-6 text-center py-10">
+                  <div className="inline-flex items-center justify-center w-10 h-10 rounded-2xl bg-accent/60 mb-2">
+                    <Search className="w-4 h-4 text-muted-foreground" />
+                  </div>
+                  <p className="text-sm text-muted-foreground">Results will appear here</p>
+                </CardContent>
+              </Card>
+            )}
+          </div>
+        </div>
 
-          {!scrapeMutation.isPending && !latestResult && history.length === 0 && (
-            <div className="text-center py-12" data-testid="section-empty">
-              <div className="inline-flex items-center justify-center w-12 h-12 rounded-2xl bg-accent/60 mb-3">
-                <Search className="w-5 h-5 text-muted-foreground" />
-              </div>
-              <p className="text-sm text-muted-foreground">
-                Enter a URL above to get started
-              </p>
+        <div className="space-y-4">
+          <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <h2 className="text-lg font-semibold" data-testid="text-leads-title">Saved Leads</h2>
+              {!leadsQuery.isLoading && (
+                <Badge variant="secondary" data-testid="badge-lead-count">{leads.length}</Badge>
+              )}
             </div>
+            <div className="flex items-center gap-2 w-full sm:w-auto">
+              <form onSubmit={handleSearch} className="flex gap-2 flex-1 sm:flex-initial" data-testid="form-search">
+                <div className="relative flex-1 sm:w-64">
+                  <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-muted-foreground pointer-events-none" />
+                  <Input
+                    type="search"
+                    placeholder="Search leads..."
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    className="pl-9"
+                    data-testid="input-search"
+                  />
+                </div>
+                <Button type="submit" variant="secondary" size="default" data-testid="button-search">
+                  <Search className="w-3.5 h-3.5" />
+                </Button>
+                {activeSearch && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="default"
+                    onClick={() => { setSearchQuery(""); setActiveSearch(""); }}
+                    data-testid="button-clear-search"
+                  >
+                    Clear
+                  </Button>
+                )}
+              </form>
+              <div className="flex gap-1">
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      variant="outline"
+                      size="icon"
+                      asChild
+                      data-testid="button-export-csv"
+                    >
+                      <a href="/api/export/csv" download>
+                        <FileSpreadsheet className="w-4 h-4" />
+                      </a>
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>Export CSV</TooltipContent>
+                </Tooltip>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      variant="outline"
+                      size="icon"
+                      asChild
+                      data-testid="button-export-json"
+                    >
+                      <a href="/api/export/json" download>
+                        <FileJson className="w-4 h-4" />
+                      </a>
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent>Export JSON</TooltipContent>
+                </Tooltip>
+              </div>
+            </div>
+          </div>
+
+          {leadsQuery.isLoading ? (
+            <div className="space-y-2">
+              {[1, 2, 3].map((i) => (
+                <Skeleton key={i} className="w-full h-12 rounded-md" />
+              ))}
+            </div>
+          ) : (
+            <LeadsTable
+              leads={leads}
+              onDelete={(id) => deleteMutation.mutate(id)}
+              isDeleting={deleteMutation.isPending}
+            />
           )}
         </div>
 
-        <footer className="mt-16 text-center">
+        <footer className="mt-12 text-center">
           <p className="text-xs text-muted-foreground/60">
-            Reads homepage, contact, and about pages to extract business details via structured data and pattern matching.
+            Extracts business details from homepage, contact, about, and service pages using structured data and pattern matching.
           </p>
         </footer>
       </div>

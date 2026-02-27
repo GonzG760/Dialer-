@@ -1,0 +1,84 @@
+Here’s a Replit prompt you can paste into your Replit AI (or use as your own checklist prompt) that forces it to build + verify the backend logic, not just the UI.
+
+⸻
+
+Replit Prompt (copy/paste)
+
+You are building a production-ready Replit app that enriches business contact info from URLs. This must be a working backend-first system, not a UI mock.
+
+Goal
+User pastes one URL or a list of URLs and the app returns and stores:
+Business Name
+Industry
+Phone Number
+Also return optional fields if found:
+Emails
+Address
+Social links
+Confidence score
+Notes on what pages were used
+
+Non negotiable requirements
+1 The backend enrichment must work end to end.
+2 Every UI action must call a real backend endpoint and display real backend results.
+3 Bulk mode must actually process multiple URLs concurrently with rate limiting.
+4 Results must be stored in SQLite, deduped by domain, and retrievable after refresh.
+5 Export CSV and JSON must export real stored results.
+6 Add clear error handling and never crash on bad URLs or non HTML content.
+
+Implementation requirements
+A Create these files and connect them:
+main.py FastAPI app with routes and HTML UI
+scraper.py all scraping and enrichment logic
+db.py SQLite init and upsert list export logic
+utils.py helpers for parsing name phone industry emails socials
+
+B Backend endpoints must exist and be testable without UI:
+POST /enrich_one accepts form field url and returns JSON {saved true lead {…}}
+POST /enrich_bulk accepts form fields urls concurrency save and returns JSON with count results
+GET /export.csv returns a CSV file from SQLite
+GET /export.json returns JSON from SQLite
+GET / returns HTML UI that uses the endpoints above
+
+C Scraper robustness
+Must crawl multiple pages when needed:
+home plus contact about locations services team pages and any discovered contact like links from nav
+Extract business name using JSON LD name then og site name then title then h1
+Extract phone using JSON LD telephone then tel links then regex validated with phonenumbers
+Extract industry using JSON LD @type mapping then JSON LD category then meta description and page text heuristics
+Validate phone number and standardize format
+Set confidence score from weighted signals and include notes describing where data came from
+
+D Operational reliability
+Use httpx async with timeouts
+Limit page fetch size and number of pages per site
+Concurrency must be bounded
+No infinite crawling
+Respect redirects
+If blocked or error return empty fields and notes, not a crash
+
+E Verification and tests
+After implementing, run automatic verification inside Replit:
+1 Add a /health route that returns {ok true, db true}
+2 Write a minimal test runner script test_run.py that:
+	•	calls enrich_one on 3 known public sites
+	•	calls enrich_bulk on those sites
+	•	asserts that at least one site returns a valid phone number
+	•	asserts that SQLite has rows after enrichment
+	•	downloads export.csv and checks it contains headers and at least 1 data row
+3 Print the test results in the console clearly PASS or FAIL
+
+F UI must be real
+The UI should:
+Let user paste a URL and submit to /enrich_one then show JSON result
+Let user paste bulk URLs and submit to /enrich_bulk then show returned list
+Show saved leads table by reading from SQLite using list_leads on page load
+Provide download links to export endpoints
+
+Output
+Generate the full code for all files above, ensure imports match requirements, and ensure the app runs with uvicorn main:app –host 0.0.0.0 –port 3000.
+Then provide the exact run steps and confirm the tests pass by showing the expected console output format.
+
+⸻
+
+If you want, I can also generate the test_run.py file for you right here so you can run it immediately in Replit and prove the scraper is working before you touch Vapi/Twilio.

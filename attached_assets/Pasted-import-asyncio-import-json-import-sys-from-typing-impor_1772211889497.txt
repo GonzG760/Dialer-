@@ -1,0 +1,100 @@
+import asyncio
+import json
+import sys
+from typing import Dict, Any, List
+
+import httpx
+
+BASE = "http://127.0.0.1:3000"
+
+# Pick stable public company sites. These may change over time,
+# but generally at least one will expose a phone.
+TEST_URLS = [
+    "https://www.plannedparenthood.org",  # often has phone patterns
+    "https://www.uhaul.com",              # often has phone patterns
+    "https://www.pensketruckrental.com",  # often has phone patterns
+]
+
+def ok(msg: str):
+    print(f"[PASS] {msg}")
+
+def fail(msg: str):
+    print(f"[FAIL] {msg}")
+    sys.exit(1)
+
+def assert_true(cond: bool, msg: str):
+    if not cond:
+        fail(msg)
+    ok(msg)
+
+def has_phone(lead: Dict[str, Any]) -> bool:
+    # Your API stores phone in "phone"
+    p = (lead.get("phone") or "").strip()
+    return len(p) >= 10
+
+async def post_form(client: httpx.AsyncClient, path: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    r = await client.post(BASE + path, data=data, timeout=60)
+    r.raise_for_status()
+    return r.json()
+
+async def get_text(client: httpx.AsyncClient, path: str) -> str:
+    r = await client.get(BASE + path, timeout=60)
+    r.raise_for_status()
+    return r.text
+
+async def get_json(client: httpx.AsyncClient, path: str) -> Any:
+    r = await client.get(BASE + path, timeout=60)
+    r.raise_for_status()
+    return r.json()
+
+async def run():
+    async with httpx.AsyncClient() as client:
+        # 1) Health check
+        health = await get_json(client, "/health")
+        assert_true(health.get("ok") is True, "/health returns ok=true")
+        assert_true(health.get("db") is True, "/health returns db=true (SQLite reachable)")
+
+        # 2) enrich_one tests
+        one_results: List[Dict[str, Any]] = []
+        for u in TEST_URLS:
+            data = await post_form(client, "/enrich_one", {"url": u})
+            assert_true(data.get("saved") is True, f"/enrich_one saved=true for {u}")
+            lead = data.get("lead") or {}
+            assert_true(isinstance(lead, dict), f"/enrich_one returns lead object for {u}")
+            assert_true("business_name" in lead, f"lead contains business_name field for {u}")
+            assert_true("industry" in lead, f"lead contains industry field for {u}")
+            assert_true("phone" in lead, f"lead contains phone field for {u}")
+            one_results.append(lead)
+
+        # Assert at least one of the test sites yields a valid phone
+        any_phone = any(has_phone(l) for l in one_results)
+        assert_true(any_phone, "At least one /enrich_one result includes a phone number")
+
+        # 3) enrich_bulk test
+        bulk_payload = {
+            "urls": "\n".join(TEST_URLS),
+            "concurrency": "4",
+            "save": "on",  # checkbox value; presence triggers saving
+        }
+        bulk = await post_form(client, "/enrich_bulk", bulk_payload)
+        assert_true(bulk.get("count", 0) == len(TEST_URLS), "/enrich_bulk returns count == number of URLs")
+        assert_true(bulk.get("saved") is True, "/enrich_bulk saved=true when save checkbox present")
+        results = bulk.get("results") or []
+        assert_true(isinstance(results, list) and len(results) == len(TEST_URLS), "/enrich_bulk returns results list")
+
+        # 4) export.json should now have rows
+        exported = await get_json(client, "/export.json")
+        assert_true(isinstance(exported, list), "/export.json returns a list")
+        assert_true(len(exported) >= 1, "/export.json contains at least 1 row (DB persisted data)")
+
+        # 5) export.csv should have header + at least one data row
+        csv_text = await get_text(client, "/export.csv")
+        lines = [l for l in csv_text.splitlines() if l.strip()]
+        assert_true(len(lines) >= 2, "/export.csv has header + at least one data row")
+        header = lines[0].lower()
+        assert_true("business_name" in header and "industry" in header and "phone" in header, "/export.csv header includes key fields")
+
+        print("\nALL TESTS PASSED ✅")
+
+if __name__ == "__main__":
+    asyncio.run(run())

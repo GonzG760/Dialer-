@@ -1,6 +1,6 @@
 import { leads, type Lead, type InsertLead } from "@shared/schema";
 import { db } from "./db";
-import { desc, ilike, or, sql } from "drizzle-orm";
+import { desc, eq, ilike, or, sql } from "drizzle-orm";
 
 export interface IStorage {
   upsertLead(data: InsertLead): Promise<Lead>;
@@ -20,7 +20,7 @@ export class DatabaseStorage implements IStorage {
       const existing = await db
         .select()
         .from(leads)
-        .where(domain ? ilike(leads.domain, keyField) : ilike(leads.final_url, keyField))
+        .where(domain ? eq(leads.domain, keyField) : eq(leads.final_url, keyField))
         .limit(1);
 
       if (existing.length > 0) {
@@ -39,7 +39,7 @@ export class DatabaseStorage implements IStorage {
             confidence: data.confidence,
             notes: data.notes,
           })
-          .where(ilike(leads.id, sql`${existing[0].id}`))
+          .where(eq(leads.id, existing[0].id))
           .returning();
         return updated;
       }
@@ -74,13 +74,13 @@ export class DatabaseStorage implements IStorage {
     const [lead] = await db
       .select()
       .from(leads)
-      .where(ilike(leads.id, sql`${id}`))
+      .where(eq(leads.id, id))
       .limit(1);
     return lead;
   }
 
   async deleteLead(id: number): Promise<void> {
-    await db.delete(leads).where(ilike(leads.id, sql`${id}`));
+    await db.delete(leads).where(eq(leads.id, id));
   }
 
   async getLeadCount(): Promise<number> {
