@@ -15,6 +15,7 @@ import {
 } from "./vapi";
 import { labelLead, applyLabels } from "./labeler";
 import { nextBestAction, searchRankedLeads, segmentStats } from "./ai-engine";
+import { normalizeIndustry } from "./industry-normalizer";
 
 function normalizePhone(raw: string): { e164: string; valid: boolean } {
   if (!raw || raw.trim().length < 7) return { e164: "", valid: false };
@@ -51,6 +52,72 @@ export async function registerRoutes(
       return res.json({ ok: true, db: true, lead_count: count, demo_mode: isDemoMode() });
     } catch (err: any) {
       return res.json({ ok: true, db: false, error: err.message });
+    }
+  });
+
+  app.get("/api/filters", async (req, res) => {
+    try {
+      const minCount = parseInt((req.query.min_count as string) || "1", 10);
+      const limit = parseInt((req.query.limit as string) || "150", 10);
+
+      async function topValues(column: any): Promise<{ value: string; count: number }[]> {
+        const rows = await db
+          .select({ value: column, count: sql<number>`count(*)` })
+          .from(crmLeads)
+          .where(sql`${column} IS NOT NULL AND ${column} != ''`)
+          .groupBy(column)
+          .having(sql`count(*) >= ${minCount}`)
+          .orderBy(sql`count(*) DESC, ${column} ASC`)
+          .limit(limit);
+        return rows.map(r => ({ value: r.value as string, count: Number(r.count) }));
+      }
+
+      const [industries, territories, owners, cities, counties, states, zips, cityGroups, zipGroups] = await Promise.all([
+        topValues(crmLeads.industry_normalized),
+        topValues(crmLeads.territory),
+        topValues(crmLeads.owner),
+        topValues(crmLeads.city),
+        topValues(crmLeads.county),
+        topValues(crmLeads.state),
+        topValues(crmLeads.zip),
+        topValues(crmLeads.city_group),
+        topValues(crmLeads.zip_group),
+      ]);
+
+      return res.json({
+        ok: true,
+        min_count: minCount,
+        limit,
+        filters: {
+          industries,
+          territories,
+          owners,
+          cities,
+          counties,
+          states,
+          zips,
+          city_groups: cityGroups,
+          zip_groups: zipGroups,
+        },
+      });
+    } catch (err: any) {
+      console.error("Filters error:", err);
+      return res.status(500).json({ ok: false, error: "Failed to load filters" });
+    }
+  });
+
+  app.post("/api/normalize-industries", async (req, res) => {
+    try {
+      const allLeads = await db.select({ id: crmLeads.id, category: crmLeads.category }).from(crmLeads);
+      let updated = 0;
+      for (const lead of allLeads) {
+        const normalized = normalizeIndustry(lead.category);
+        await db.update(crmLeads).set({ industry_normalized: normalized }).where(eq(crmLeads.id, lead.id));
+        updated++;
+      }
+      return res.json({ ok: true, updated });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: "Failed to normalize" });
     }
   });
 

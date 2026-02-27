@@ -115,6 +115,12 @@ A full-stack lead enrichment tool with CRM and VAPI dialer integration. Features
 - `GET /api/calls` - Team call log with filters (list_name, territory, owner, industry, city, zip, status, start, end, limit). Returns calls enriched with lead info.
 - `GET /api/pipeline` - Pipeline stage counts + demo-booked drilldown. Filterable by territory/owner/industry/city/zip.
 
+### Filters & Industry Normalization
+- `GET /api/filters?min_count=&limit=` - Dynamic dropdown values from DB with counts (industries, territories, owners, cities, counties, states, zips, city_groups, zip_groups). Uses `industry_normalized` for clean industry buckets.
+- `POST /api/normalize-industries` - Backfill all existing leads with normalized industry (one-time migration)
+- `server/industry-normalizer.ts` - Regex-based industry normalizer (30+ buckets: Plumbing, HVAC, Solar, Roofing, Electrical, etc.)
+- New leads auto-normalize on upsert via `storage.upsertCrmLead()`
+
 ### AI Endpoints
 - `GET /api/ai/next_best_action?lead_id=` - Heuristic next best action recommendation (call_now, schedule_follow_up, book_demo, prep_demo, enrich_contact, cool_off, do_not_call)
 - `POST /api/ai/search` - Ranked lead search with segment stats boost. Accepts query, filters (industry/city/zip/territory/county/owner), limit.

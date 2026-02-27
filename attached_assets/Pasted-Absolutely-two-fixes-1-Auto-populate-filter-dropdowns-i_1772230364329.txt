@@ -1,0 +1,225 @@
+Absolutely — two fixes:
+	1.	Auto-populate filter dropdowns (industries, territories, owners, zips, cities, etc.) from your DB so you never hand-maintain them.
+	2.	Collapse “too many sub-industries” into a clean set of normalized industries (and still keep the raw value if you want).
+
+Below is the exact code to do both.
+
+⸻
+
+1) Backend: add /filters endpoint (dynamic dropdown values)
+
+This returns only values that exist in your DB, with counts, so the UI stays clean.
+
+Add to main.py
+
+import sqlite3
+from fastapi import Query
+
+@app.get("/filters")
+def filters(
+    min_count: int = Query(2, description="Only show values appearing at least this many times"),
+    limit: int = Query(150, description="Max values per field"),
+):
+    con = sqlite3.connect("leads.db")
+    con.row_factory = sqlite3.Row
+    cur = con.cursor()
+
+    def top_values(field: str):
+        cur.execute(f"""
+            SELECT COALESCE({field},'') as v, COUNT(*) as c
+            FROM leads
+            WHERE COALESCE({field},'') != ''
+            GROUP BY v
+            HAVING COUNT(*) >= ?
+            ORDER BY c DESC, v ASC
+            LIMIT ?
+        """, (min_count, limit))
+        return [{"value": r["v"], "count": r["c"]} for r in cur.fetchall()]
+
+    out = {
+        "industries": top_values("industry_normalized") if _column_exists(cur, "leads", "industry_normalized") else top_values("industry"),
+        "territories": top_values("territory"),
+        "owners": top_values("owner"),
+        "lists": top_values("list_name"),
+        "cities": top_values("city"),
+        "counties": top_values("county"),
+        "states": top_values("state"),
+        "zips": top_values("zip"),
+        "city_groups": top_values("city_group") if _column_exists(cur, "leads", "city_group") else [],
+        "zip_groups": top_values("zip_group") if _column_exists(cur, "leads", "zip_group") else [],
+    }
+
+    con.close()
+    return {"ok": True, "min_count": min_count, "limit": limit, "filters": out}
+
+
+def _column_exists(cur, table: str, col: str) -> bool:
+    cur.execute(f"PRAGMA table_info({table})")
+    cols = [r[1] for r in cur.fetchall()]
+    return col in cols
+
+✅ Now your AI Search can call /filters and auto-update dropdowns every load.
+✅ min_count trims noise (sub-industries that show once don’t appear).
+
+⸻
+
+2) Normalize industries (fix the “too many sub-industries” problem)
+
+Best approach:
+	•	Keep industry_raw (original scraped)
+	•	Store industry_normalized (clean bucket)
+
+Add columns + migration
+
+In db.py, add to your migration:
+
+_add_column_if_missing(cur, "leads", "industry_raw", "TEXT")
+_add_column_if_missing(cur, "leads", "industry_normalized", "TEXT")
+
+Then, when creating a lead:
+	•	set industry_raw = payload industry
+	•	set industry_normalized = normalize(industry_raw)
+
+⸻
+
+Create industry_normalizer.py (NEW)
+
+This is deterministic + debuggable. You can expand buckets later.
+
+import re
+
+BUCKETS = [
+    ("Auto Detailing", [
+        r"\bauto detail", r"\bcar detail", r"\bceramic coating", r"\bpaint correction",
+        r"\bmobil(e)? detail", r"\bvehicle detailing"
+    ]),
+    ("Plumbing", [r"\bplumb", r"\bdrain", r"\bsewer", r"\bwater heater"]),
+    ("HVAC", [r"\bhvac\b", r"\bheating", r"\bair conditioning", r"\bac repair", r"\bfurnace"]),
+    ("Roofing", [r"\broof", r"\bgutter"]),
+    ("Landscaping", [r"\blandscap", r"\blawn", r"\bturf", r"\birrigation", r"\btree service"]),
+    ("Solar", [r"\bsolar\b", r"\bphotovoltaic", r"\bpv\b"]),
+    ("Electrical", [r"\belectric", r"\belectrician", r"\bpanel upgrade", r"\bwiring"]),
+    ("General Contractor", [r"\bgeneral contractor", r"\bremodel", r"\brenovation", r"\bconstruction"]),
+    ("Pest Control", [r"\bpest", r"\btermite", r"\bexterminat"]),
+    ("Cleaning", [r"\bcleaning\b", r"\bjanitorial", r"\bmaid", r"\bcarpet cleaning"]),
+    ("Med Spa", [r"\bmed spa", r"\baesthetic", r"\bbotox", r"\bfillers", r"\blaser"]),
+    ("Dental", [r"\bdentist", r"\bdental"]),
+    ("Chiropractic", [r"\bchiropract"]),
+    ("Legal", [r"\blaw firm", r"\battorney", r"\blawyer"]),
+    ("Real Estate", [r"\breal estate", r"\brealtor", r"\bbrokerage"]),
+    ("Insurance", [r"\binsurance"]),
+    ("Marketing Agency", [r"\bmarketing\b", r"\bad agency", r"\bseo\b", r"\bppc\b"]),
+    ("Restaurant", [r"\brestaurant", r"\bcafe", r"\bcoffee", r"\bpizzeria", r"\bbar\b"]),
+]
+
+def normalize_industry(industry_raw: str) -> str:
+    s = (industry_raw or "").lower().strip()
+    s = re.sub(r"\s+", " ", s)
+
+    if not s:
+        return "Unknown"
+
+    for name, patterns in BUCKETS:
+        for p in patterns:
+            if re.search(p, s):
+                return name
+
+    # basic fallbacks
+    if "contractor" in s:
+        return "General Contractor"
+    if "repair" in s:
+        return "Home Services"
+    if "service" in s:
+        return "Services"
+
+    return "Other"
+
+
+⸻
+
+Wire it into lead creation (POST /leads)
+
+In main.py where you build row:
+
+from industry_normalizer import normalize_industry
+
+industry_raw = payload.get("industry","") or ""
+row["industry_raw"] = industry_raw
+row["industry_normalized"] = normalize_industry(industry_raw)
+
+Now “sub-industries” don’t clutter your dropdowns.
+
+⸻
+
+3) Update AI Search to use normalized industries + auto dropdown refresh
+
+Update /ai/search usage
+
+Your AI search should filter by industry_normalized instead of raw industry (or allow both).
+
+In ai_engine.py, where you accept filters, change:
+	•	use industry_normalized when present.
+
+Simplest: in _where() include:
+
+for k in ["industry_normalized","territory","owner","city","zip","county","list_name","city_group","zip_group"]:
+
+And update the UI to send industry_normalized as industry.
+
+⸻
+
+4) Frontend: AI Search dropdowns that auto-update
+
+Update the AI Search page JS: instead of calling /analytics, call /filters.
+
+Replace your loadDropdowns() function with this:
+
+async function loadDropdowns() {
+  const res = await fetch("/filters?min_count=2&limit=150");
+  const data = await res.json();
+  const f = data.filters || {};
+
+  function fill(id, arr){
+    const sel = document.getElementById(id);
+    if (!sel) return;
+    sel.innerHTML = '<option value="">All</option>';
+    (arr || []).forEach(o => {
+      const opt = document.createElement("option");
+      opt.value = o.value;
+      opt.textContent = `${o.value} (${o.count})`;
+      sel.appendChild(opt);
+    });
+  }
+
+  fill("industry", f.industries);
+  fill("territory", f.territories);
+  fill("owner", f.owners);
+  fill("zip", f.zips);
+  fill("city", f.cities);
+  fill("list_name", f.lists);
+  // if you have them in the UI:
+  // fill("city_group", f.city_groups);
+  // fill("zip_group", f.zip_groups);
+}
+
+And call it on page load.
+
+⸻
+
+5) Optional: “search-as-you-type” within dropdowns (enterprise feel)
+
+If you want to keep 150 values but still be usable:
+	•	replace <select> with a small searchable dropdown (I can add a vanilla JS component)
+
+⸻
+
+Quick result
+
+After these changes:
+	•	AI Search dropdowns auto-update based on your DB
+	•	No more 200 weird “industries” — you’ll have 10–30 clean buckets
+	•	You can still keep the raw industry for detail view + audits
+
+⸻
+
+If you paste your current AI Search HTML snippet (just the select IDs you’re using), I’ll tailor the exact JS + which filters to show so it stays clean, not too much but still manager-grade.

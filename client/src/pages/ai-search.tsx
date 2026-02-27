@@ -60,9 +60,24 @@ interface NBAResponse {
   recommendation: { action: string; reason: string; confidence: number };
 }
 
-interface PipelineData {
+interface FilterValue {
+  value: string;
+  count: number;
+}
+
+interface FiltersData {
   ok: boolean;
-  dropdowns: { territories: string[]; owners: string[]; industries: string[] };
+  filters: {
+    industries: FilterValue[];
+    territories: FilterValue[];
+    owners: FilterValue[];
+    cities: FilterValue[];
+    counties: FilterValue[];
+    states: FilterValue[];
+    zips: FilterValue[];
+    city_groups: FilterValue[];
+    zip_groups: FilterValue[];
+  };
 }
 
 const STAGE_COLORS: Record<string, string> = {
@@ -101,8 +116,8 @@ export default function AISearchPage() {
   const [city, setCity] = useState("");
   const [expandedLead, setExpandedLead] = useState<number | null>(null);
 
-  const dropdownsQuery = useQuery<PipelineData>({
-    queryKey: ["/api/pipeline"],
+  const filtersQuery = useQuery<FiltersData>({
+    queryKey: ["/api/filters"],
   });
 
   const filters: Record<string, string> = {};
@@ -156,7 +171,7 @@ export default function AISearchPage() {
 
   const results = searchMutation.data?.results || [];
   const seg = segmentQuery.data;
-  const dd = dropdownsQuery.data?.dropdowns;
+  const ff = filtersQuery.data?.filters;
 
   return (
     <div className="min-h-screen bg-background">
@@ -192,48 +207,52 @@ export default function AISearchPage() {
 
             <div className="grid grid-cols-2 gap-2">
               <Select value={territory || "_all"} onValueChange={v => setTerritory(v === "_all" ? "" : v)}>
-                <SelectTrigger className="rounded-lg text-xs" data-testid="select-territory">
+                <SelectTrigger className="text-xs" data-testid="select-territory">
                   <SelectValue placeholder="Territory" />
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="_all">All Territories</SelectItem>
-                  {dd?.territories?.map(t => (
-                    <SelectItem key={t} value={t}>{t}</SelectItem>
+                  {ff?.territories?.map(t => (
+                    <SelectItem key={t.value} value={t.value}>{t.value} ({t.count})</SelectItem>
                   ))}
                 </SelectContent>
               </Select>
 
               <Select value={industry || "_all"} onValueChange={v => setIndustry(v === "_all" ? "" : v)}>
-                <SelectTrigger className="rounded-lg text-xs" data-testid="select-industry">
+                <SelectTrigger className="text-xs" data-testid="select-industry">
                   <SelectValue placeholder="Industry" />
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="_all">All Industries</SelectItem>
-                  {dd?.industries?.map(i => (
-                    <SelectItem key={i} value={i}>{i}</SelectItem>
+                  {ff?.industries?.map(i => (
+                    <SelectItem key={i.value} value={i.value}>{i.value} ({i.count})</SelectItem>
                   ))}
                 </SelectContent>
               </Select>
 
               <Select value={owner || "_all"} onValueChange={v => setOwner(v === "_all" ? "" : v)}>
-                <SelectTrigger className="rounded-lg text-xs" data-testid="select-owner">
+                <SelectTrigger className="text-xs" data-testid="select-owner">
                   <SelectValue placeholder="Owner" />
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="_all">All Owners</SelectItem>
-                  {dd?.owners?.map(o => (
-                    <SelectItem key={o} value={o}>{o}</SelectItem>
+                  {ff?.owners?.map(o => (
+                    <SelectItem key={o.value} value={o.value}>{o.value} ({o.count})</SelectItem>
                   ))}
                 </SelectContent>
               </Select>
 
-              <Input
-                className="rounded-lg text-xs"
-                placeholder="City filter..."
-                value={city}
-                onChange={e => setCity(e.target.value)}
-                data-testid="input-city-filter"
-              />
+              <Select value={city || "_all"} onValueChange={v => setCity(v === "_all" ? "" : v)}>
+                <SelectTrigger className="text-xs" data-testid="select-city">
+                  <SelectValue placeholder="City" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="_all">All Cities</SelectItem>
+                  {ff?.cities?.map(c => (
+                    <SelectItem key={c.value} value={c.value}>{c.value} ({c.count})</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
             </div>
 
             <Button

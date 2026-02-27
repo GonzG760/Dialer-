@@ -1,3 +1,4 @@
+import { normalizeIndustry } from "./industry-normalizer";
 import {
   leads, directoryLeads, scrapeLists, crmLeads, callBatches, callAttempts, dncList, campaigns,
   type Lead, type InsertLead,
@@ -325,6 +326,7 @@ export class DatabaseStorage implements IStorage {
         address: data.address || existing[0].address,
         website: data.website || existing[0].website,
         category: data.category || existing[0].category,
+        industry_normalized: normalizeIndustry(data.category || existing[0].category),
         listing_url: data.listing_url || existing[0].listing_url,
         phone_e164: phone || existing[0].phone_e164,
         phone_raw: data.phone_raw || existing[0].phone_raw,
@@ -352,6 +354,7 @@ export class DatabaseStorage implements IStorage {
       ...data,
       fingerprint: data.fingerprint || null,
       enrichment_status: enrichStatus,
+      industry_normalized: normalizeIndustry(data.category),
     }).returning();
     return inserted;
   }

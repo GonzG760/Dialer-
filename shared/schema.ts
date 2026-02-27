@@ -220,6 +220,7 @@ export const crmLeads = pgTable("crm_leads", {
   zip: text("zip"),
   county: text("county"),
   category: text("category"),
+  industry_normalized: text("industry_normalized"),
   tags: text("tags").default("[]"),
   raw_source_url: text("raw_source_url"),
   raw_source_payload: text("raw_source_payload"),

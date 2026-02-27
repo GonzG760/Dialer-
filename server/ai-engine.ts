@@ -29,7 +29,7 @@ export async function segmentStats(filters: Record<string, string>): Promise<Seg
   const leadsQuery = db.select().from(crmLeads);
   allLeads = await leadsQuery;
 
-  if (filters.industry) allLeads = allLeads.filter(l => (l.category || "") === filters.industry);
+  if (filters.industry) allLeads = allLeads.filter(l => (l.industry_normalized || l.category || "") === filters.industry);
   if (filters.city) allLeads = allLeads.filter(l => (l.city || "") === filters.city);
   if (filters.zip) allLeads = allLeads.filter(l => (l.zip || "") === filters.zip);
   if (filters.territory) allLeads = allLeads.filter(l => (l.territory || "") === filters.territory);
@@ -129,7 +129,7 @@ export async function searchRankedLeads(
       .limit(limit * 2);
   }
 
-  if (filters.industry) results = results.filter(l => (l.category || "") === filters.industry);
+  if (filters.industry) results = results.filter(l => (l.industry_normalized || l.category || "") === filters.industry);
   if (filters.city) results = results.filter(l => (l.city || "") === filters.city);
   if (filters.zip) results = results.filter(l => (l.zip || "") === filters.zip);
   if (filters.territory) results = results.filter(l => (l.territory || "") === filters.territory);
