@@ -6,7 +6,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import {
   ChevronLeft, BarChart3, Users, Phone, Calendar,
   Ban, TrendingUp, UserCheck, PhoneCall, GitBranch,
-  List,
+  List, Brain,
 } from "lucide-react";
 import type { AnalyticsData } from "@shared/schema";
 
@@ -61,6 +61,20 @@ export default function AnalyticsPage() {
                 <List className="w-5 h-5 mx-auto mb-1 text-cyan-500" />
                 <p className="text-sm font-semibold">Call Log</p>
                 <p className="text-[10px] text-muted-foreground">Team call history</p>
+              </CardContent>
+            </Card>
+          </Link>
+        </div>
+
+        <div className="mb-4">
+          <Link href="/ai-search">
+            <Card className="rounded-xl cursor-pointer hover:border-primary/50 transition-colors" data-testid="link-ai-search">
+              <CardContent className="p-4 flex items-center gap-3">
+                <Brain className="w-6 h-6 text-primary" />
+                <div>
+                  <p className="text-sm font-semibold">AI Search & Insights</p>
+                  <p className="text-[10px] text-muted-foreground">Rank leads by fit, get next-best-action recommendations</p>
+                </div>
               </CardContent>
             </Card>
           </Link>

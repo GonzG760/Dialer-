@@ -37,6 +37,14 @@ export async function registerRoutes(
   httpServer: Server,
   app: Express,
 ): Promise<Server> {
+  app.use("/api", (req, res, next) => {
+    res.header("Access-Control-Allow-Origin", "*");
+    res.header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+    res.header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key");
+    if (req.method === "OPTIONS") return res.sendStatus(204);
+    next();
+  });
+
   app.get("/api/health", async (_req, res) => {
     try {
       const count = await storage.getLeadCount();
@@ -1968,6 +1976,119 @@ export async function registerRoutes(
       return res.json({ message: "Removed from DNC" });
     } catch (err: any) {
       return res.status(500).json({ message: "Failed to remove from DNC." });
+    }
+  });
+
+  app.get("/api/mobile/config", async (_req, res) => {
+    return res.json({
+      ok: true,
+      version: "1.0.0",
+      demo_mode: isDemoMode(),
+      endpoints: {
+        health: "/api/health",
+        lists: "/api/lists",
+        leads: "/api/lists/:list_id/leads",
+        dial: "/api/dial",
+        disposition: "/api/disposition",
+        pipeline: "/api/pipeline",
+        calls: "/api/calls",
+        analytics: "/api/analytics",
+        ai_search: "/api/ai/search",
+        ai_nba: "/api/ai/next_best_action",
+        ai_segments: "/api/ai/segment_stats",
+        campaigns: "/api/campaigns",
+        dnc: "/api/dnc",
+      },
+    });
+  });
+
+  app.get("/api/mobile/leads", async (req, res) => {
+    try {
+      const listName = (req.query.list_name as string) || "";
+      const territory = (req.query.territory as string) || "";
+      const owner = (req.query.owner as string) || "";
+      const stage = (req.query.stage as string) || "";
+      const search = (req.query.q as string) || "";
+      const limit = parseInt((req.query.limit as string) || "50", 10);
+      const offset = parseInt((req.query.offset as string) || "0", 10);
+
+      const conditions: any[] = [];
+      if (territory) conditions.push(eq(crmLeads.territory, territory));
+      if (owner) conditions.push(eq(crmLeads.owner, owner));
+      if (stage) conditions.push(eq(crmLeads.pipeline_stage, stage));
+      if (search) {
+        const like = `%${search}%`;
+        conditions.push(or(
+          ilike(crmLeads.business_name, like),
+          ilike(crmLeads.phone_e164, like),
+          ilike(crmLeads.city, like),
+        ));
+      }
+
+      if (listName) {
+        const lists = await storage.listLists();
+        const list = lists.find(l => l.name === listName);
+        if (list) conditions.push(eq(crmLeads.list_id, list.id));
+      }
+
+      let query = db.select().from(crmLeads);
+      if (conditions.length === 1) {
+        query = query.where(conditions[0]) as any;
+      } else if (conditions.length > 1) {
+        query = query.where(sql`${sql.join(conditions, sql` AND `)}`) as any;
+      }
+
+      const results = await query
+        .orderBy(desc(crmLeads.created_at))
+        .offset(offset)
+        .limit(limit);
+
+      return res.json({
+        ok: true,
+        count: results.length,
+        leads: results.map((l: CrmLead) => ({
+          id: l.id,
+          list_id: l.list_id,
+          business_name: l.business_name,
+          phone: l.phone_e164 || l.phone_raw,
+          city: l.city,
+          state: l.state,
+          zip: l.zip,
+          territory: l.territory,
+          category: l.category,
+          pipeline_stage: l.pipeline_stage || "new",
+          lead_status: l.lead_status,
+          owner: l.owner,
+          enrichment_status: l.enrichment_status,
+          last_call_at: l.last_call_at,
+          next_followup_at: l.next_followup_at,
+        })),
+      });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: "Failed to fetch leads" });
+    }
+  });
+
+  app.get("/api/mobile/dashboard", async (_req, res) => {
+    try {
+      const lists = await storage.listLists();
+      const analyticsData = await storage.getAnalytics();
+      const seg = await segmentStats({});
+
+      return res.json({
+        ok: true,
+        lists_count: lists.length,
+        total_leads: analyticsData.total_leads,
+        mvl_ready: analyticsData.leads_mvl_ready,
+        connect_rate: seg.rates.connect_rate,
+        demo_rate: seg.rates.demo_rate,
+        win_rate: seg.rates.win_rate,
+        total_calls: seg.calls.total_calls,
+        connected_calls: seg.calls.connected,
+        pipeline_stages: analyticsData.by_pipeline_stage,
+      });
+    } catch (err: any) {
+      return res.status(500).json({ ok: false, error: "Failed to load dashboard" });
     }
   });
 

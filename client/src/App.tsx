@@ -14,6 +14,7 @@ import CallLogPage from "@/pages/call-log";
 import CampaignsPage from "@/pages/campaigns";
 import CampaignDetailPage from "@/pages/campaign-detail";
 import DialerPage from "@/pages/dialer";
+import AISearchPage from "@/pages/ai-search";
 
 function Router() {
   return (
@@ -28,6 +29,7 @@ function Router() {
       <Route path="/analytics" component={AnalyticsPage} />
       <Route path="/pipeline" component={PipelinePage} />
       <Route path="/call-log" component={CallLogPage} />
+      <Route path="/ai-search" component={AISearchPage} />
       <Route component={NotFound} />
     </Switch>
   );

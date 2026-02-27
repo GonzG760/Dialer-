@@ -28,7 +28,8 @@ A full-stack lead enrichment tool with CRM and VAPI dialer integration. Features
 - `client/src/pages/lists.tsx` - CRM Lists page (create, scrape, manage)
 - `client/src/pages/crm-leads.tsx` - Leads within a list (search, filter, call, DNC, pipeline stage, timeline, notes, owner, follow-up) with lead drawer (Info/Timeline/Notes tabs + NBA card)
 - `client/src/pages/batch.tsx` - Dial batch setup + live progress + pause/resume/stop
-- `client/src/pages/analytics.tsx` - Analytics dashboard + links to Pipeline and Call Log
+- `client/src/pages/analytics.tsx` - Analytics dashboard + links to Pipeline, Call Log, and AI Search
+- `client/src/pages/ai-search.tsx` - AI-powered lead search (ranked results, segment stats, next-best-action per lead)
 - `client/src/pages/pipeline.tsx` - Pipeline view (stage bar chart, filters by territory/owner/industry, demo-booked drilldown)
 - `client/src/pages/call-log.tsx` - Team call history (filterable by owner, status, date range)
 - `client/src/lib/gamification.ts` - Client-side XP, levels, streaks, badges (localStorage)
@@ -141,6 +142,12 @@ A full-stack lead enrichment tool with CRM and VAPI dialer integration. Features
 ### DNC
 - `GET /api/dnc` - List DNC entries
 - `DELETE /api/dnc/:phone` - Remove from DNC
+
+### Mobile API (CORS enabled, Expo/React Native ready)
+- `GET /api/mobile/config` - Returns API version, demo mode status, and full endpoint map
+- `GET /api/mobile/leads?q=&list_name=&territory=&owner=&stage=&limit=&offset=` - Simplified lead listing for mobile (flat payload)
+- `GET /api/mobile/dashboard` - Aggregated dashboard data (list count, lead count, conversion rates, pipeline breakdown)
+- All `/api/*` endpoints have CORS headers (`Access-Control-Allow-Origin: *`) for cross-origin access from mobile apps
 
 ## Blueprint Alignment
 
