@@ -12,6 +12,9 @@ export interface IStorage {
 
 export class DatabaseStorage implements IStorage {
   async upsertLead(data: InsertLead): Promise<Lead> {
+    if (!data || !data.input_url) {
+      throw new Error("Invalid lead data");
+    }
     const domain = data.domain || "";
     const finalUrl = data.final_url || "";
     const keyField = domain || finalUrl;

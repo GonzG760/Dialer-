@@ -415,23 +415,22 @@ export async function enrichOne(inputUrl: string): Promise<EnrichResult> {
 }
 
 export async function enrichMany(urls: string[], concurrency = 5): Promise<EnrichResult[]> {
-  const results: EnrichResult[] = [];
   const queue = urls.filter((u) => u.trim());
-  let active = 0;
+  const results: EnrichResult[] = new Array(queue.length);
+  let completed = 0;
   let idx = 0;
 
   return new Promise((resolve) => {
     function next() {
-      if (results.length === queue.length) {
+      if (completed === queue.length) {
         resolve(results);
         return;
       }
-      while (active < concurrency && idx < queue.length) {
+      while (idx < queue.length && (idx - completed) < concurrency) {
         const i = idx++;
-        active++;
         enrichOne(queue[i]).then((r) => {
           results[i] = r;
-          active--;
+          completed++;
           next();
         }).catch(() => {
           results[i] = {
@@ -439,7 +438,7 @@ export async function enrichMany(urls: string[], concurrency = 5): Promise<Enric
             business_name: "", industry: "", phone: "", emails: "", address: "",
             socials: "{}", confidence: 0, notes: "Error during enrichment",
           };
-          active--;
+          completed++;
           next();
         });
       }
