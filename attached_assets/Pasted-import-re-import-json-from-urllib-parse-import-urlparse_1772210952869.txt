@@ -1,0 +1,245 @@
+import re
+import json
+from urllib.parse import urlparse, urljoin
+
+import httpx
+import phonenumbers
+from bs4 import BeautifulSoup
+from fastapi import FastAPI, Form
+from fastapi.responses import HTMLResponse, JSONResponse
+
+app = FastAPI()
+
+UA = {"User-Agent": "ContactScraper/1.0"}
+
+PHONE_REGEX = re.compile(r"(\+?\d[\d\-\s\(\)\.]{7,}\d)")
+TEL_REGEX = re.compile(r"tel:\s*([^\s\"'>]+)", re.I)
+
+CONTACT_PATHS = ["/contact", "/contact-us", "/about", "/about-us", "/locations", "/location"]
+
+# Map schema @type to a readable “industry”
+TYPE_MAP = {
+    "Dentist": "Dental",
+    "Physician": "Medical",
+    "Chiropractor": "Chiropractic",
+    "Plumber": "Home Services - Plumbing",
+    "Electrician": "Home Services - Electrical",
+    "RoofingContractor": "Home Services - Roofing",
+    "RealEstateAgent": "Real Estate",
+    "LegalService": "Legal",
+    "AccountingService": "Accounting",
+    "Restaurant": "Restaurant",
+    "LocalBusiness": "Local Business",
+    "ProfessionalService": "Professional Services",
+    "Organization": "Organization",
+}
+
+def normalize_url(url: str) -> str:
+    url = url.strip()
+    if not url.startswith(("http://", "https://")):
+        url = "https://" + url
+    return url
+
+def root_domain(url: str) -> str:
+    p = urlparse(url)
+    return f"{p.scheme}://{p.netloc}"
+
+def pick_best_name(soup: BeautifulSoup, jsonld_objs: list) -> str:
+    # 1) JSON-LD name
+    for obj in jsonld_objs:
+        name = obj.get("name")
+        if isinstance(name, str) and len(name.strip()) > 1:
+            return name.strip()
+
+    # 2) og:site_name
+    og = soup.find("meta", property="og:site_name")
+    if og and og.get("content"):
+        return og["content"].strip()
+
+    # 3) title
+    if soup.title and soup.title.string:
+        t = soup.title.string.strip()
+        if t:
+            # remove common separators
+            return t.split("|")[0].split("—")[0].split("-")[0].strip()
+
+    # 4) h1
+    h1 = soup.find("h1")
+    if h1:
+        text = h1.get_text(" ", strip=True)
+        if text:
+            return text
+
+    return ""
+
+def parse_jsonld(soup: BeautifulSoup) -> list:
+    objs = []
+    for tag in soup.find_all("script", type="application/ld+json"):
+        try:
+            data = json.loads(tag.string or "")
+            # JSON-LD can be a dict, list, or contain @graph
+            if isinstance(data, dict) and "@graph" in data and isinstance(data["@graph"], list):
+                objs.extend([x for x in data["@graph"] if isinstance(x, dict)])
+            elif isinstance(data, dict):
+                objs.append(data)
+            elif isinstance(data, list):
+                objs.extend([x for x in data if isinstance(x, dict)])
+        except Exception:
+            continue
+    return objs
+
+def pick_industry(jsonld_objs: list, soup: BeautifulSoup) -> str:
+    # 1) JSON-LD @type
+    for obj in jsonld_objs:
+        t = obj.get("@type")
+        if isinstance(t, list):
+            # prefer the most specific (non-Organization)
+            t = [x for x in t if x != "Organization"] + t
+            t = t[0] if t else None
+        if isinstance(t, str) and t:
+            if t in TYPE_MAP:
+                return TYPE_MAP[t]
+            # If it’s a schema type we don’t map, return it as-is
+            if t not in ("WebSite", "WebPage"):
+                return t
+
+        # 2) sometimes "category" is present
+        cat = obj.get("category")
+        if isinstance(cat, str) and cat.strip():
+            return cat.strip()
+
+    # 3) meta description keyword hint (light heuristic)
+    desc = soup.find("meta", attrs={"name": "description"})
+    if desc and desc.get("content"):
+        d = desc["content"].lower()
+        for k, v in [
+            ("roof", "Home Services - Roofing"),
+            ("plumb", "Home Services - Plumbing"),
+            ("electric", "Home Services - Electrical"),
+            ("dent", "Dental"),
+            ("chiropr", "Chiropractic"),
+            ("law", "Legal"),
+            ("attorney", "Legal"),
+            ("account", "Accounting"),
+            ("restaurant", "Restaurant"),
+            ("real estate", "Real Estate"),
+        ]:
+            if k in d:
+                return v
+
+    return ""
+
+def extract_phone_candidates(html: str) -> list:
+    cands = []
+    # tel: links
+    for m in TEL_REGEX.findall(html):
+        cands.append(m)
+
+    # generic regex
+    for m in PHONE_REGEX.findall(html):
+        cands.append(m)
+
+    # normalize separators
+    cleaned = []
+    for c in cands:
+        c = c.strip().replace(" ", "").replace(".", "-")
+        cleaned.append(c)
+    return list(dict.fromkeys(cleaned))  # de-dupe preserving order
+
+def validate_phone(cands: list, default_region="US") -> str:
+    for c in cands:
+        # remove tel: prefix & junk
+        c2 = re.sub(r"^tel:", "", c, flags=re.I)
+        c2 = re.sub(r"[^\d\+]", "", c2)
+
+        try:
+            num = phonenumbers.parse(c2, default_region)
+            if phonenumbers.is_valid_number(num):
+                return phonenumbers.format_number(num, phonenumbers.PhoneNumberFormat.NATIONAL)
+        except Exception:
+            continue
+    return ""
+
+async def fetch_html(client: httpx.AsyncClient, url: str) -> str:
+    try:
+        r = await client.get(url, headers=UA, timeout=15, follow_redirects=True)
+        ct = (r.headers.get("content-type") or "").lower()
+        if "text/html" not in ct:
+            return ""
+        return r.text[:250000]
+    except Exception:
+        return ""
+
+async def scrape_url(url: str) -> dict:
+    url = normalize_url(url)
+    base = root_domain(url)
+
+    async with httpx.AsyncClient() as client:
+        # Try homepage first
+        html_home = await fetch_html(client, url)
+        pages = [(url, html_home)]
+
+        # Add common pages if needed
+        for p in CONTACT_PATHS:
+            pages.append((urljoin(base, p), ""))
+
+        # Fetch additional pages (skip if already the same as homepage)
+        for i, (u, h) in enumerate(pages):
+            if h:
+                continue
+            pages[i] = (u, await fetch_html(client, u))
+
+    best = {"business_name": "", "industry": "", "phone_number": "", "source_url": url}
+
+    for (page_url, html) in pages:
+        if not html:
+            continue
+        soup = BeautifulSoup(html, "lxml")
+        jsonld = parse_jsonld(soup)
+
+        if not best["business_name"]:
+            best["business_name"] = pick_best_name(soup, jsonld)
+
+        if not best["industry"]:
+            best["industry"] = pick_industry(jsonld, soup)
+
+        if not best["phone_number"]:
+            cands = extract_phone_candidates(html)
+            best["phone_number"] = validate_phone(cands)
+
+        # stop early if we have all 3
+        if best["business_name"] and best["industry"] and best["phone_number"]:
+            best["source_url"] = page_url
+            break
+
+    return best
+
+@app.get("/", response_class=HTMLResponse)
+def home():
+    return """
+    <html>
+      <head>
+        <title>Contact Info Scraper</title>
+        <style>
+          body { font-family: Arial; max-width: 820px; margin: 40px auto; padding: 0 16px; }
+          input { width: 100%; padding: 12px; margin: 8px 0 14px; }
+          button { padding: 12px 16px; cursor: pointer; }
+          .note { color: #666; font-size: 13px; }
+        </style>
+      </head>
+      <body>
+        <h2>Scrape Business Contact Info</h2>
+        <form method="post" action="/scrape">
+          <label>Business URL</label>
+          <input name="url" placeholder="example.com or https://example.com" />
+          <button type="submit">Scrape</button>
+        </form>
+        <p class="note">Pulls Business Name, Industry, Phone by reading the site (home + contact/about pages).</p>
+      </body>
+    </html>
+    """
+
+@app.post("/scrape")
+async def scrape(url: str = Form(...)):
+    data = await scrape_url(url)
+    return JSONResponse(data)
